@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "family-doc-pipeline"
+version = "0.1.0"
+description = "Local-first Python + React/Remotion pipeline transforming Google Takeout archives into annual family documentaries."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai==3.12.0",
+    "pydantic>=2.9",
+    "pillow-heif",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
