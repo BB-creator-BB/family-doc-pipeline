@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import copy
+import json
+import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1703,3 +1706,16 @@ class TestTimelineManifestSchema:
         with pytest.raises(ValidationError):
             TimelineManifest.model_validate(data2)
 
+
+def test_build_brief_json_examples_validate() -> None:
+    """Both ~~~json example blocks in BUILD_BRIEF.md must validate against canonical schemas."""
+    brief_path = Path(__file__).resolve().parent.parent / "BUILD_BRIEF.md"
+    text = brief_path.read_text(encoding="utf-8")
+    blocks = re.findall(r"~~~json\n(.*?)\n~~~", text, flags=re.DOTALL)
+    assert len(blocks) == 2, f"Expected 2 ~~~json blocks in BUILD_BRIEF.md, found {len(blocks)}"
+
+    storyboard = Storyboard.model_validate(json.loads(blocks[0]))
+    manifest = TimelineManifest.model_validate(json.loads(blocks[1]))
+
+    assert storyboard.schema_version == "2.3"
+    assert manifest.schema_version == "2.3"

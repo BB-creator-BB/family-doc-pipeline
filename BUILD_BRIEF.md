@@ -187,7 +187,7 @@ Local FastAPI backend + React/Vite frontend at `http://localhost:8080`:
     {
       "track_id": "score_01",
       "mood_prompt": "Warm nostalgic acoustic guitar and soft cello, 92 BPM, instrumental only",
-      "chapter_ids": ["ch_01", "ch_02"],
+      "chapter_ids": ["ch_01"],
       "audio_path": "generated/2016/music/score_01.wav",
       "base_gain_db": -8.0,
       "crossfade_sec": 2.0
@@ -222,7 +222,7 @@ Local FastAPI backend + React/Vite frontend at `http://localhost:8080`:
           "start_sec": null,
           "end_sec": null,
           "duration_sec": 4.0,
-          "transition_out": { "type": "cross_dissolve", "duration_sec": 0.5 },
+          "transition_out": null,
           "lower_third": "Ho Chi Minh City • April 2016",
           "cloud_blocked": true,
           "safety_override_by_human": false,
