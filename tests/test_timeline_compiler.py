@@ -712,68 +712,71 @@ def test_static_photos_are_always_omitted_from_clip_audio_events(
 
 
 def test_video_source_span_reconciles_within_one_frame_and_voiceover_clamps() -> None:
-    """Tests 0.05s storyboard trim tolerance reconciliation, VO clamping, and music path fallback."""
-    sb = Storyboard.model_validate(
-        {
-            "schema_version": "2.3",
-            "year": 2016,
-            "status": "locked",
-            "cuts": ["local_master"],
-            "fps": 30,
-            "target_duration_sec": 5.0,
-            "soundtrack": [
-                {
-                    "track_id": "score_auto",
-                    "mood_prompt": "Soft guitar",
-                    "chapter_ids": ["ch_01"],
-                    "audio_path": None,
-                    "base_gain_db": -10.0,
-                    "crossfade_sec": 0.0,
-                }
-            ],
-            "chapters": [
-                {
-                    "chapter_id": "ch_01",
-                    "title": "Trim Edge",
-                    "title_card_sec": 0.0,
-                    "approved": True,
-                    "voiceovers": [
-                        {
-                            "vo_id": "vo_long",
-                            "audio_path": "context/long_memo.m4a",
-                            "anchor_slot_id": "v1",
-                            "offset_sec": 1.0,
-                            "duration_sec": 20.0,  # Exceeds total_frames -> must clamp
-                        }
-                    ],
-                    "clips": [
-                        {
-                            "slot_id": "v1",
-                            "asset_id": "sha_vid_edge",
-                            "media_type": "video",
-                            "treatment": "trim",
-                            "start_sec": 10.0,
-                            "end_sec": 15.0,
-                            "duration_sec": 5.05,  # 1.5-frame delta allowed in Schema 1
-                            "transition_out": None,
-                            "cloud_blocked": False,
-                            "export_scope": "both",
-                            "ducking_intervals_sec": [[0.5, 5.05]],
-                        }
-                    ],
-                }
-            ],
-        }
-    )
+    """Tests video end_sec-start_sec quantization, strict VO bounds (+1f rounding), and music path."""
+    base_dict: dict[str, Any] = {
+        "schema_version": "2.3",
+        "year": 2016,
+        "status": "locked",
+        "cuts": ["local_master"],
+        "fps": 30,
+        "target_duration_sec": 5.0,
+        "soundtrack": [
+            {
+                "track_id": "score_auto",
+                "mood_prompt": "Soft guitar",
+                "chapter_ids": ["ch_01"],
+                "audio_path": None,
+                "base_gain_db": -10.0,
+                "crossfade_sec": 0.0,
+            }
+        ],
+        "chapters": [
+            {
+                "chapter_id": "ch_01",
+                "title": "Trim Edge",
+                "title_card_sec": 0.0,
+                "approved": True,
+                "voiceovers": [
+                    {
+                        "vo_id": "vo_1f_round",
+                        "audio_path": "context/exact_memo.m4a",
+                        "anchor_slot_id": "v1",
+                        "offset_sec": 1.0,
+                        # round(4.033 * 30) == 121 -> 30 + 121 == 151 == total_frames + 1
+                        "duration_sec": 4.033,
+                    }
+                ],
+                "clips": [
+                    {
+                        "slot_id": "v1",
+                        "asset_id": "sha_vid_edge",
+                        "media_type": "video",
+                        "treatment": "trim",
+                        "start_sec": 10.0,
+                        "end_sec": 15.0,
+                        # Differs by 0.033s (would round to 151 if derived from duration_sec)
+                        "duration_sec": 5.033,
+                        "transition_out": None,
+                        "cloud_blocked": False,
+                        "export_scope": "both",
+                        "ducking_intervals_sec": [[0.5, 5.033]],
+                    }
+                ],
+            }
+        ],
+    }
 
+    # (a) Video duration_frames quantizes directly from end_sec - start_sec (150, not 151)
+    # and (d) 1-frame VO quantization rounding at total_frames succeeds cleanly.
+    sb = Storyboard.model_validate(base_dict)
     manifest = compile_cut(sb, None, "local_master", resolution=Resolution(width=3840, height=2160))
     assert manifest.resolution == Resolution(width=3840, height=2160)
     clip = manifest.visual_tracks[0]
     assert clip.kind == "clip"
     assert clip.duration_frames == 150
-    assert abs((clip.source_out_sec - clip.source_in_sec) * 30 - clip.duration_frames) <= 1.0
+    assert manifest.total_frames == 150
+    assert abs((clip.source_out_sec - clip.source_in_sec) * 30 - clip.duration_frames) == 0.0
 
-    # Voiceover clamped to total_frames (150) cleanly.
     vo = manifest.audio_plan.voiceover_events[0]
     assert vo.timeline_start_frame == 30
     assert vo.timeline_end_frame == manifest.total_frames == 150
@@ -786,6 +789,30 @@ def test_video_source_span_reconciles_within_one_frame_and_voiceover_clamps() ->
     assert music.timeline_end_frame == 150
     assert music.fade_in_sec == 0.0
     assert music.fade_out_sec == 0.0
+
+    # (b) VO overrunning total_frames by >1 frame raises ValueError (no silent truncation).
+    overrun_2f = copy.deepcopy(base_dict)
+    overrun_2f["chapters"][0]["voiceovers"][0]["duration_sec"] = 4.067  # 30 + 122 = 152 > 151
+    with pytest.raises(ValueError, match="exceeding total_frames"):
+        compile_cut(Storyboard.model_validate(overrun_2f), None, "local_master")
+
+    overrun_long = copy.deepcopy(base_dict)
+    overrun_long["chapters"][0]["voiceovers"][0]["duration_sec"] = 20.0
+    with pytest.raises(ValueError, match="exceeding total_frames"):
+        compile_cut(Storyboard.model_validate(overrun_long), None, "local_master")
+
+    # (c) vo_start_frame >= total_frames raises ValueError.
+    vo_at_end = copy.deepcopy(base_dict)
+    vo_at_end["chapters"][0]["voiceovers"][0]["offset_sec"] = 5.0  # frame 150 == total_frames
+    vo_at_end["chapters"][0]["voiceovers"][0]["duration_sec"] = 1.0
+    with pytest.raises(ValueError, match=">= total_frames"):
+        compile_cut(Storyboard.model_validate(vo_at_end), None, "local_master")
+
+    vo_past_end = copy.deepcopy(base_dict)
+    vo_past_end["chapters"][0]["voiceovers"][0]["offset_sec"] = 6.5  # frame 195 > total_frames
+    vo_past_end["chapters"][0]["voiceovers"][0]["duration_sec"] = 1.0
+    with pytest.raises(ValueError, match=">= total_frames"):
+        compile_cut(Storyboard.model_validate(vo_past_end), None, "local_master")
 
 
 # ---------------------------------------------------------------------------
@@ -839,12 +866,14 @@ def test_youtube_chapters_txt_formatting_and_file_export(
     lm_written = write_youtube_chapters_txt(lm, tmp_path)
     assert lm_written == tmp_path / "2016_local_master_chapters.txt"
     assert lm_written.read_text(encoding="utf-8") == expected_lm_txt
+    assert lm_written.read_bytes() == expected_lm_txt.encode("utf-8")
 
     # Writing to an explicit file path creates parent directories as needed.
     explicit_path = tmp_path / "exports" / "2016_youtube_safe_chapters.txt"
     yt_written = write_youtube_chapters_txt(yt, explicit_path)
     assert yt_written == explicit_path
     assert yt_written.read_text(encoding="utf-8") == expected_yt_txt
+    assert yt_written.read_bytes() == expected_yt_txt.encode("utf-8")
 
 
 def test_youtube_chapters_txt_formats_hour_plus_timestamps(tmp_path: Path) -> None:
@@ -924,3 +953,316 @@ def test_compile_cut_rejects_mutated_invalid_storyboard_and_unknown_cut(
     mutated.chapters[0].clips[0].export_scope = "both"
     with pytest.raises(ValueError):
         compile_cut(mutated, seeded_db, "local_master")
+
+
+# ---------------------------------------------------------------------------
+# Review Regression & Edge-Case Coverage
+# ---------------------------------------------------------------------------
+
+
+def test_compile_cut_rejects_youtube_safe_when_absent_from_storyboard_cuts(
+    seeded_db: sqlite3.Connection,
+) -> None:
+    # Case 1: cuts=["local_master"] even when local_only slot still carries a valid substitute.
+    raw_with_sub = _load_fixture_15_dict()
+    raw_with_sub["cuts"] = ["local_master"]
+    sb_with_sub = Storyboard.model_validate(raw_with_sub)
+
+    assert compile_cut(sb_with_sub, seeded_db, "local_master").total_frames == 2085
+    with pytest.raises(SafetyGateError, match="storyboard.cuts") as exc_with_sub:
+        compile_cut(sb_with_sub, seeded_db, "youtube_safe")
+    assert exc_with_sub.value.slot_id == "<storyboard>"
+    assert exc_with_sub.value.asset_id is None
+
+    # Case 2: cuts=["local_master"] when every single clip has export_scope="both" and is DB-clean.
+    raw_all_clean = _load_fixture_15_dict()
+    raw_all_clean["cuts"] = ["local_master"]
+    raw_all_clean["chapters"][0]["clips"].pop(3)  # Remove local_only ch01_004
+    sb_all_clean = Storyboard.model_validate(raw_all_clean)
+
+    with pytest.raises(SafetyGateError, match="storyboard.cuts") as exc_clean:
+        compile_cut(sb_all_clean, seeded_db, "youtube_safe")
+    assert len(exc_clean.value.violations) == 1
+    assert exc_clean.value.violations[0].slot_id == "<storyboard>"
+
+
+def test_non_contiguous_soundtrack_chapter_ids_emit_separate_runs(
+    seeded_db: sqlite3.Connection,
+) -> None:
+    raw = _load_fixture_15_dict()
+    raw["soundtrack"] = [
+        {
+            "track_id": "score_reprise",
+            "mood_prompt": "Warm acoustic theme reprised in finale",
+            "chapter_ids": ["ch_03", "ch_01", "ch_01"],  # Unsorted + duplicate + non-contiguous
+            "audio_path": "generated/2016/music/score_01.wav",
+            "base_gain_db": -8.0,
+            "crossfade_sec": 2.0,
+        },
+        {
+            "track_id": "score_middle",
+            "mood_prompt": "Bright coastal piano",
+            "chapter_ids": ["ch_02"],
+            "audio_path": "generated/2016/music/score_02.wav",
+            "base_gain_db": -9.0,
+            "crossfade_sec": 2.0,
+        },
+    ]
+
+    manifest = compile_cut(Storyboard.model_validate(raw), seeded_db, "local_master")
+    events = manifest.audio_plan.music_events
+    assert len(events) == 3
+
+    reprise_1, reprise_2, middle = events
+    assert reprise_1.track_id == "score_reprise"
+    assert (reprise_1.timeline_start_frame, reprise_1.timeline_end_frame) == (0, 690)
+    assert (reprise_1.fade_in_sec, reprise_1.fade_out_sec) == (1.0, 2.0)
+
+    assert reprise_2.track_id == "score_reprise"
+    assert (reprise_2.timeline_start_frame, reprise_2.timeline_end_frame) == (1365, 2085)
+    assert (reprise_2.fade_in_sec, reprise_2.fade_out_sec) == (2.0, 1.5)
+
+    assert middle.track_id == "score_middle"
+    assert (middle.timeline_start_frame, middle.timeline_end_frame) == (690, 1380)
+    assert (middle.fade_in_sec, middle.fade_out_sec) == (2.0, 2.0)
+
+    # Interior of ch_02 (frames 690..1365) is never covered by score_reprise.
+    for ev in (reprise_1, reprise_2):
+        assert ev.timeline_end_frame <= 690 or ev.timeline_start_frame >= 1365
+
+
+def test_native_motion_custom_resolver_inherits_db_duration_and_clamps_ducking(
+    seeded_db: sqlite3.Connection,
+) -> None:
+    # Set motion_photo duration_sec in archive.db to 1.4s (42 frames at 30 fps).
+    seeded_db.execute(
+        "UPDATE assets SET duration_sec = 1.4 WHERE file_sha256 = ?",
+        ("sha256_ch01_002_motion",),
+    )
+    seeded_db.commit()
+
+    raw = _load_fixture_15_dict()
+    # ch01_002 is a 4.0s (120-frame) native_motion slot starting at frame 195 (6.5s).
+    # Active motion audio runs [6.5s, 7.9s]; [1.4, 3.9] starts at 7.9s (during hold still).
+    raw["chapters"][0]["clips"][1]["ducking_intervals_sec"] = [[0.5, 3.8], [1.4, 3.9]]
+    sb = Storyboard.model_validate(raw)
+
+    def portrait_layout_resolver(
+        candidate: ClipCandidate,
+        year: int,
+        cut_name: CutName,
+    ) -> ResolvedAssetMedia:
+        del cut_name
+        if candidate.media_type == "motion_photo" and candidate.treatment == "native_motion":
+            return ResolvedAssetMedia(
+                asset_path=f"generated/{year}/stills/{candidate.asset_id}.jpg",
+                layout="vertical_ambient_blur",
+                motion_clip_path=f"generated/{year}/normalized/{candidate.asset_id}_motion.mp4",
+            )
+        return ResolvedAssetMedia(asset_path=f"generated/{year}/media/{candidate.asset_id}")
+
+    manifest = compile_cut(
+        sb,
+        seeded_db,
+        "local_master",
+        asset_media_resolver=portrait_layout_resolver,
+    )
+    visual = next(t for t in manifest.visual_tracks if t.item_id == "ch01_002")
+    assert visual.kind == "clip"
+    assert visual.layout == "vertical_ambient_blur"
+    assert visual.motion_duration_frames == 42
+
+    audio = next(e for e in manifest.audio_plan.clip_audio_events if e.item_id == "ch01_002")
+    assert (audio.source_in_sec, audio.source_out_sec) == (0.0, 1.4)
+    assert (audio.timeline_start_sec, audio.timeline_end_sec) == (6.5, 10.5)
+    assert audio.speech_or_laughter_timeline_sec == [(7.0, 7.9)]
+
+    # Very short motion audio (6 frames == 0.2s) bounds fade_in/out to half of active audio (0.1s).
+    def brief_motion_resolver(
+        candidate: ClipCandidate,
+        year: int,
+        cut_name: CutName,
+    ) -> ResolvedAssetMedia:
+        del cut_name
+        if candidate.treatment == "native_motion":
+            return ResolvedAssetMedia(
+                asset_path=f"generated/{year}/stills/{candidate.asset_id}.jpg",
+                motion_clip_path=f"generated/{year}/normalized/{candidate.asset_id}_motion.mp4",
+                motion_duration_frames=6,
+                has_audio=True,
+            )
+        return ResolvedAssetMedia(asset_path=f"generated/{year}/media/{candidate.asset_id}")
+
+    brief_manifest = compile_cut(
+        sb,
+        seeded_db,
+        "local_master",
+        asset_media_resolver=brief_motion_resolver,
+    )
+    brief_audio = next(
+        e for e in brief_manifest.audio_plan.clip_audio_events if e.item_id == "ch01_002"
+    )
+    assert brief_audio.fade_in_sec == pytest.approx(0.1, abs=1e-6)
+    assert brief_audio.fade_out_sec == pytest.approx(0.1, abs=1e-6)
+    assert brief_audio.speech_or_laughter_timeline_sec == []
+
+
+def test_native_motion_missing_motion_clip_path_raises(
+    fixture_15_storyboard: Storyboard,
+    seeded_db: sqlite3.Connection,
+) -> None:
+    def missing_motion_path_resolver(
+        candidate: ClipCandidate,
+        year: int,
+        cut_name: CutName,
+    ) -> ResolvedAssetMedia:
+        del cut_name
+        return ResolvedAssetMedia(
+            asset_path=f"generated/{year}/stills/{candidate.asset_id}.jpg",
+            motion_clip_path=None,
+        )
+
+    with pytest.raises(ValueError, match="motion_clip_path"):
+        compile_cut(
+            fixture_15_storyboard,
+            seeded_db,
+            "local_master",
+            asset_media_resolver=missing_motion_path_resolver,
+        )
+
+
+def test_cross_chapter_cross_dissolve_into_zero_title_card_chapter() -> None:
+    sb = Storyboard.model_validate(
+        {
+            "schema_version": "2.3",
+            "year": 2016,
+            "status": "locked",
+            "cuts": ["local_master"],
+            "fps": 30,
+            "target_duration_sec": 10.0,
+            "chapters": [
+                {
+                    "chapter_id": "ch_01",
+                    "title": "Part One",
+                    "title_card_sec": 0.0,
+                    "approved": True,
+                    "clips": [
+                        {
+                            "slot_id": "ch01_001",
+                            "asset_id": "asset_1",
+                            "media_type": "photo",
+                            "treatment": "ken_burns",
+                            "duration_sec": 4.0,
+                            "transition_out": {"type": "cross_dissolve", "duration_sec": 0.5},
+                            "cloud_blocked": False,
+                            "export_scope": "both",
+                        }
+                    ],
+                },
+                {
+                    "chapter_id": "ch_02",
+                    "title": "Part Two",
+                    "title_card_sec": 0.0,
+                    "approved": True,
+                    "clips": [
+                        {
+                            "slot_id": "ch02_001",
+                            "asset_id": "asset_2",
+                            "media_type": "photo",
+                            "treatment": "ken_burns",
+                            "duration_sec": 4.0,
+                            "transition_out": None,
+                            "cloud_blocked": False,
+                            "export_scope": "both",
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+
+    manifest = compile_cut(sb, None, "local_master")
+    assert [t.item_id for t in manifest.visual_tracks] == ["ch01_001", "ch02_001"]
+    first, second = manifest.visual_tracks
+    assert (first.timeline_start_frame, first.timeline_end_frame) == (0, 120)
+    assert (second.timeline_start_frame, second.timeline_end_frame) == (105, 225)
+    assert second.transition_in is not None
+    assert second.transition_in.type == "cross_dissolve"
+    assert second.transition_in.frames == 15
+    assert manifest.total_frames == 225
+    assert manifest.youtube_chapters[1].chapter_id == "ch_02"
+    assert manifest.youtube_chapters[1].start_frame == 105
+    assert manifest.youtube_chapters[1].timestamp_str == "00:03"
+
+
+def test_youtube_safe_substitute_shorter_than_primary_shifts_downstream_negatively(
+    seeded_db: sqlite3.Connection,
+) -> None:
+    raw = _load_fixture_15_dict()
+    sub = raw["chapters"][0]["clips"][3]["youtube_safe_substitute"]
+    # Shorten substitute from 6.5s to 2.5s (4.0s primary -> 2.5s substitute == -45 frames / -1.5s).
+    sub["start_sec"] = 1.5
+    sub["end_sec"] = 4.0
+    sub["duration_sec"] = 2.5
+    sub["ducking_intervals_sec"] = [[0.5, 2.0]]
+
+    manifests = compile_all_cuts(Storyboard.model_validate(raw), seeded_db)
+    lm = manifests["local_master"]
+    yt = manifests["youtube_safe"]
+
+    assert lm.total_frames == 2085
+    assert yt.total_frames == 2040
+    assert yt.total_frames - lm.total_frames == -45
+
+    seen_swap = False
+    for lm_item, yt_item in zip(lm.visual_tracks, yt.visual_tracks, strict=True):
+        if lm_item.item_id == "ch01_004":
+            assert yt_item.timeline_start_frame == lm_item.timeline_start_frame == 435
+            assert yt_item.timeline_end_frame - lm_item.timeline_end_frame == -45
+            seen_swap = True
+        elif not seen_swap:
+            assert yt_item.timeline_start_frame == lm_item.timeline_start_frame
+        else:
+            assert yt_item.timeline_start_frame - lm_item.timeline_start_frame == -45
+            assert yt_item.timeline_end_frame - lm_item.timeline_end_frame == -45
+
+    assert yt.youtube_chapters[1].start_frame - lm.youtube_chapters[1].start_frame == -45
+    assert yt.youtube_chapters[2].start_frame - lm.youtube_chapters[2].start_frame == -45
+
+
+def test_dual_cut_storyboard_immutability_and_manifest_independence(
+    seeded_db: sqlite3.Connection,
+) -> None:
+    raw = _load_fixture_15_dict()
+    raw_snapshot = copy.deepcopy(raw)
+    sb = Storyboard.model_validate(copy.deepcopy(raw))
+    sb_snapshot = sb.model_dump(mode="python")
+    shared_resolution = Resolution(width=1920, height=1080)
+
+    manifests_from_dict = compile_all_cuts(raw, seeded_db, resolution=shared_resolution)
+    manifests_from_model = compile_all_cuts(sb, seeded_db, resolution=shared_resolution)
+
+    assert raw == raw_snapshot
+    assert sb.model_dump(mode="python") == sb_snapshot
+    assert manifests_from_dict["local_master"] == manifests_from_model["local_master"]
+    assert manifests_from_dict["youtube_safe"] == manifests_from_model["youtube_safe"]
+
+    lm = manifests_from_model["local_master"]
+    yt = manifests_from_model["youtube_safe"]
+    yt_snapshot = yt.model_dump(mode="python")
+
+    assert lm.resolution is not yt.resolution
+    assert lm.resolution is not shared_resolution
+    assert yt.resolution is not shared_resolution
+    assert lm.visual_tracks is not yt.visual_tracks
+    assert lm.youtube_chapters is not yt.youtube_chapters
+    assert lm.audio_plan is not yt.audio_plan
+    assert lm.audio_plan.music_events is not yt.audio_plan.music_events
+
+    # Mutating local_master in place cannot leak into youtube_safe or shared_resolution.
+    lm.resolution.width = 1280
+    lm.visual_tracks.clear()
+    lm.youtube_chapters.clear()
+    lm.audio_plan.music_events.clear()
+    assert shared_resolution.width == 1920
+    assert yt.model_dump(mode="python") == yt_snapshot
