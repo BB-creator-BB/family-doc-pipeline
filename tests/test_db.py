@@ -5,15 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from src.db import (
     AssetNotFoundError,
+    _atomic,
     compute_cache_key,
     compute_input_set_hash,
     connect_db,
@@ -32,22 +33,6 @@ from src.db import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FORBIDDEN_SAMPLING_KEYS = frozenset({"temperature", "top_p", "top_k"})
-
-
-def _load_yaml_module() -> Any:
-    """Import PyYAML, falling back to Ubuntu system dist-packages when needed."""
-    try:
-        import yaml  # type: ignore[import-untyped]
-
-        return yaml
-    except ModuleNotFoundError:
-        dist_packages = "/usr/lib/python3/dist-packages"
-        if Path(dist_packages).is_dir() and dist_packages not in sys.path:
-            sys.path.append(dist_packages)
-            import yaml  # type: ignore[import-untyped]
-
-            return yaml
-        raise
 
 
 def _collect_all_keys(obj: Any) -> set[str]:
@@ -85,8 +70,20 @@ class TestSchemaAndPragmas:
             assert conn.row_factory is sqlite3.Row
             journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
             foreign_keys = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+            busy_timeout = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
             assert str(journal_mode).lower() == "wal"
             assert foreign_keys == 1
+            assert busy_timeout == 5000
+        finally:
+            conn.close()
+
+    def test_connect_db_supports_sqlite_file_uri(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "uri_archive.db"
+        conn = connect_db(f"file:{db_file.as_posix()}?mode=rwc")
+        try:
+            init_db(conn)
+            assert db_file.exists()
+            assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
         finally:
             conn.close()
 
@@ -319,12 +316,20 @@ class TestSQLiteCheckConstraints:
                 ("sha_d", -0.1),
             ),
             (
+                "INSERT INTO assets (file_sha256, lat, lon) VALUES (?, ?, ?)",
+                ("sha_lat", 91.0, 0.0),
+            ),
+            (
+                "INSERT INTO assets (file_sha256, lat, lon) VALUES (?, ?, ?)",
+                ("sha_lon", 0.0, -181.0),
+            ),
+            (
                 "INSERT INTO assets (file_sha256, lat) VALUES (?, ?)",
-                ("sha_lat", 91.0),
+                ("sha_lat_only", 10.7769),
             ),
             (
                 "INSERT INTO assets (file_sha256, lon) VALUES (?, ?)",
-                ("sha_lon", -181.0),
+                ("sha_lon_only", 106.7009),
             ),
             (
                 """
@@ -351,6 +356,35 @@ class TestSQLiteCheckConstraints:
     ) -> None:
         with pytest.raises(sqlite3.IntegrityError), db_conn:
             db_conn.execute(sql, params)
+
+    @pytest.mark.parametrize("status", ["pending", "borderline", "blocked", "clear"])
+    def test_cloud_blocked_one_with_youtube_approved_one_rejected_on_insert_and_update(
+        self, db_conn: sqlite3.Connection, status: str
+    ) -> None:
+        with pytest.raises(sqlite3.IntegrityError), db_conn:
+            db_conn.execute(
+                """
+                INSERT INTO assets (
+                    file_sha256, safety_status, cloud_blocked, youtube_approved
+                ) VALUES (?, ?, 1, 1)
+                """,
+                (f"sha_yt_ins_{status}", status),
+            )
+
+        with db_conn:
+            db_conn.execute(
+                """
+                INSERT INTO assets (
+                    file_sha256, safety_status, cloud_blocked, youtube_approved
+                ) VALUES (?, ?, 1, 0)
+                """,
+                (f"sha_yt_upd_{status}", status),
+            )
+        with pytest.raises(sqlite3.IntegrityError), db_conn:
+            db_conn.execute(
+                "UPDATE assets SET youtube_approved = 1 WHERE file_sha256 = ?",
+                (f"sha_yt_upd_{status}",),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -576,6 +610,229 @@ class TestTakeoutDeduplication:
                 people_json='["Sam"]',
             )
 
+    def test_duplicate_path_preserves_metadata_gps_and_video_flags(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        sha = "1" * 64
+        upsert_asset_with_path(
+            db_conn,
+            file_sha256=sha,
+            rel_path="Photos from 2016/VID_0001.mp4",
+            album=None,
+            year=2016,
+            media_type="video",
+            duration_sec=12.5,
+            source_type="camera",
+            taken_local_iso="2016-04-12T09:15:00",
+            timezone_name="Asia/Ho_Chi_Minh",
+            tz_source="exif_offset",
+            lat=10.7769,
+            lon=106.7009,
+            phash="abcd1234",
+            chapter_raw_id="month_2016_04",
+            is_burst_primary=1,
+            is_vfr=1,
+            is_hdr=1,
+        )
+
+        # Duplicate album copy with degraded/fallback metadata must NOT clobber valid fields.
+        upsert_asset_with_path(
+            db_conn,
+            file_sha256=sha,
+            rel_path="Album/VID_0001.mp4",
+            album="Album",
+            year=2017,
+            media_type="photo",
+            duration_sec=0.0,
+            source_type="messaging",
+            taken_local_iso="2017-01-01T00:00:00",
+            timezone_name="America/Vancouver",
+            tz_source="undated",
+            lat=49.2827,
+            lon=-123.1207,
+            phash="ffff0000",
+            chapter_raw_id="undated_review",
+            is_burst_primary=0,
+            is_vfr=0,
+            is_hdr=0,
+        )
+
+        asset = get_asset(db_conn, sha)
+        assert asset is not None
+        assert asset["year"] == 2016
+        assert asset["media_type"] == "video"
+        assert asset["duration_sec"] == pytest.approx(12.5)
+        assert asset["source_type"] == "camera"
+        assert asset["taken_local_iso"] == "2016-04-12T09:15:00"
+        assert asset["timezone_name"] == "Asia/Ho_Chi_Minh"
+        assert asset["tz_source"] == "exif_offset"
+        assert asset["lat"] == pytest.approx(10.7769)
+        assert asset["lon"] == pytest.approx(106.7009)
+        assert asset["phash"] == "abcd1234"
+        assert asset["chapter_raw_id"] == "month_2016_04"
+        assert asset["is_burst_primary"] == 1
+        assert asset["is_vfr"] == 1
+        assert asset["is_hdr"] == 1
+
+    def test_duplicate_path_upgrades_time_group_by_tz_source_precedence_atomically(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        sha = "2" * 64
+        # Initial ingest is undated with NULL GPS.
+        upsert_asset_with_path(
+            db_conn,
+            file_sha256=sha,
+            rel_path="Album/IMG_0010.jpg",
+            album="Album",
+            tz_source="undated",
+            chapter_raw_id="undated_review",
+        )
+
+        # Duplicate path provides home_fallback timestamp + valid GPS pair -> upgrades atomically.
+        upsert_asset_with_path(
+            db_conn,
+            file_sha256=sha,
+            rel_path="Photos from 2016/IMG_0010.jpg",
+            taken_local_iso="2016-05-01T08:00:00",
+            timezone_name="America/Vancouver",
+            tz_source="home_fallback",
+            lat=49.2827,
+            lon=-123.1207,
+            chapter_raw_id="month_2016_05",
+        )
+        asset = get_asset(db_conn, sha)
+        assert asset is not None
+        assert asset["taken_local_iso"] == "2016-05-01T08:00:00"
+        assert asset["timezone_name"] == "America/Vancouver"
+        assert asset["tz_source"] == "home_fallback"
+        assert asset["chapter_raw_id"] == "month_2016_05"
+        assert asset["lat"] == pytest.approx(49.2827)
+        assert asset["lon"] == pytest.approx(-123.1207)
+
+        # Higher-precedence tz_source missing timezone_name must NOT produce a torn tuple.
+        upsert_asset_with_path(
+            db_conn,
+            file_sha256=sha,
+            rel_path="Album2/IMG_0010.jpg",
+            taken_local_iso="2016-05-01T15:00:00",
+            timezone_name=None,
+            tz_source="gps",
+        )
+        asset_no_tear = get_asset(db_conn, sha)
+        assert asset_no_tear is not None
+        assert asset_no_tear["taken_local_iso"] == "2016-05-01T08:00:00"
+        assert asset_no_tear["timezone_name"] == "America/Vancouver"
+        assert asset_no_tear["tz_source"] == "home_fallback"
+
+        # Complete higher-precedence gps group replaces all three fields atomically.
+        upsert_asset_with_path(
+            db_conn,
+            file_sha256=sha,
+            rel_path="Album3/IMG_0010.jpg",
+            taken_local_iso="2016-05-01T15:00:00",
+            timezone_name="Asia/Ho_Chi_Minh",
+            tz_source="gps",
+            lat=10.7769,
+            lon=106.7009,
+        )
+        asset_gps = get_asset(db_conn, sha)
+        assert asset_gps is not None
+        assert asset_gps["taken_local_iso"] == "2016-05-01T15:00:00"
+        assert asset_gps["timezone_name"] == "Asia/Ho_Chi_Minh"
+        assert asset_gps["tz_source"] == "gps"
+        # Existing GPS was already populated, so it is preserved.
+        assert asset_gps["lat"] == pytest.approx(49.2827)
+        assert asset_gps["lon"] == pytest.approx(-123.1207)
+
+        # Lower-precedence nearest_gps cannot downgrade gps.
+        upsert_asset_with_path(
+            db_conn,
+            file_sha256=sha,
+            rel_path="Album4/IMG_0010.jpg",
+            taken_local_iso="2016-05-01T12:00:00",
+            timezone_name="Europe/Ljubljana",
+            tz_source="nearest_gps",
+        )
+        asset_kept = get_asset(db_conn, sha)
+        assert asset_kept is not None
+        assert asset_kept["taken_local_iso"] == "2016-05-01T15:00:00"
+        assert asset_kept["timezone_name"] == "Asia/Ho_Chi_Minh"
+        assert asset_kept["tz_source"] == "gps"
+
+    def test_upsert_rejects_half_gps_and_invalid_tz_source(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        with pytest.raises(ValueError, match="lat and lon"):
+            upsert_asset_with_path(
+                db_conn,
+                file_sha256="sha_half_lat",
+                rel_path="2016/half_lat.jpg",
+                lat=10.7769,
+            )
+        with pytest.raises(ValueError, match="lat and lon"):
+            upsert_asset_with_path(
+                db_conn,
+                file_sha256="sha_half_lon",
+                rel_path="2016/half_lon.jpg",
+                lon=106.7009,
+            )
+        with pytest.raises(ValueError, match="tz_source"):
+            upsert_asset_with_path(
+                db_conn,
+                file_sha256="sha_bad_tz",
+                rel_path="2016/bad_tz.jpg",
+                tz_source="os_mtime",
+            )
+
+    def test_mid_transaction_asset_paths_failure_rolls_back_assets_insert(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        with db_conn:
+            db_conn.execute(
+                """
+                CREATE TEMP TRIGGER fail_asset_paths_insert
+                BEFORE INSERT ON asset_paths
+                BEGIN
+                    SELECT RAISE(ABORT, 'boom');
+                END;
+                """
+            )
+        try:
+            with pytest.raises(sqlite3.IntegrityError, match="boom"):
+                upsert_asset_with_path(
+                    db_conn,
+                    file_sha256="sha_mid_tx_rollback",
+                    rel_path="2016/boom.jpg",
+                    year=2016,
+                )
+        finally:
+            with db_conn:
+                db_conn.execute("DROP TRIGGER IF EXISTS temp.fail_asset_paths_insert")
+
+        # Statement 1 (INSERT INTO assets) must have rolled back when statement 2 failed.
+        assert get_asset(db_conn, "sha_mid_tx_rollback") is None
+        assert get_asset_paths(db_conn, "sha_mid_tx_rollback") == []
+
+    def test_nested_atomic_after_select_only_outer_rolls_back_inner_write(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        with pytest.raises(RuntimeError, match="abort outer"), _atomic(db_conn):
+            # BEGIN IMMEDIATE means outer is already in_transaction before any DML.
+            db_conn.execute("SELECT 1").fetchone()
+            assert db_conn.in_transaction is True
+            upsert_asset_with_path(
+                db_conn,
+                file_sha256="sha_nested_rollback",
+                rel_path="2016/nested.jpg",
+                year=2016,
+            )
+            assert get_asset(db_conn, "sha_nested_rollback") is not None
+            raise RuntimeError("abort outer")
+
+        assert db_conn.in_transaction is False
+        assert get_asset(db_conn, "sha_nested_rollback") is None
+        assert get_asset_paths(db_conn, "sha_nested_rollback") == []
+
 
 # ---------------------------------------------------------------------------
 # 4. Fail-Closed Safety & YouTube Lookups and State Transitions
@@ -749,6 +1006,166 @@ class TestSafetyAndYouTubeGating:
         cloud_allowed_after = [s for s in all_candidates if is_cloud_upload_allowed(db_conn, s)]
         assert cloud_allowed_after == [borderline[0], borderline[1]] + swimwear
         assert not is_cloud_upload_allowed(db_conn, borderline[2])
+
+    def test_record_safety_scan_never_downgrades_blocked_or_borderline(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        # 1. Blocked row cannot be unblocked by re-scan returning 'clear' or 'borderline'.
+        sha_blk = "sha_rescan_blocked"
+        upsert_asset_with_path(db_conn, file_sha256=sha_blk, rel_path="2016/r_blk.jpg")
+        record_safety_scan(db_conn, sha_blk, safety_status="blocked", youtube_review=False)
+
+        record_safety_scan(db_conn, sha_blk, safety_status="clear", youtube_review=True)
+        row_blk = get_asset(db_conn, sha_blk)
+        assert row_blk is not None
+        assert row_blk["safety_status"] == "blocked"
+        assert row_blk["cloud_blocked"] == 1
+        assert row_blk["safety_override_by_human"] == 0
+        assert row_blk["youtube_review"] == 1  # monotonic OR
+        assert row_blk["youtube_approved"] == 0
+        assert is_cloud_upload_allowed(db_conn, sha_blk) is False
+
+        # Human-rejected item (approved=False -> blocked) also cannot be unblocked by re-scan.
+        sha_hrej = "sha_rescan_human_rejected"
+        upsert_asset_with_path(db_conn, file_sha256=sha_hrej, rel_path="2016/r_hrej.jpg")
+        record_safety_scan(db_conn, sha_hrej, safety_status="borderline")
+        set_safety_override(db_conn, sha_hrej, approved=False)
+        record_safety_scan(db_conn, sha_hrej, safety_status="clear")
+        assert is_cloud_upload_allowed(db_conn, sha_hrej) is False
+        row_hrej = get_asset(db_conn, sha_hrej)
+        assert row_hrej is not None
+        assert row_hrej["safety_status"] == "blocked"
+        assert row_hrej["cloud_blocked"] == 1
+
+        # 2. Borderline row cannot be cleared by automated re-scan; 'blocked' escalates it.
+        sha_bdr = "sha_rescan_borderline"
+        upsert_asset_with_path(db_conn, file_sha256=sha_bdr, rel_path="2016/r_bdr.jpg")
+        record_safety_scan(db_conn, sha_bdr, safety_status="borderline")
+        record_safety_scan(db_conn, sha_bdr, safety_status="clear")
+        row_bdr = get_asset(db_conn, sha_bdr)
+        assert row_bdr is not None
+        assert row_bdr["safety_status"] == "borderline"
+        assert row_bdr["cloud_blocked"] == 1
+        assert is_cloud_upload_allowed(db_conn, sha_bdr) is False
+
+        record_safety_scan(db_conn, sha_bdr, safety_status="blocked")
+        row_bdr_esc = get_asset(db_conn, sha_bdr)
+        assert row_bdr_esc is not None
+        assert row_bdr_esc["safety_status"] == "blocked"
+        assert row_bdr_esc["cloud_blocked"] == 1
+
+    def test_record_safety_scan_preserves_human_override_unless_blocked_and_tracks_youtube(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        # Human-overridden item keeps override on 'borderline' and 'clear' re-scans.
+        sha_ov = "sha_rescan_override"
+        upsert_asset_with_path(db_conn, file_sha256=sha_ov, rel_path="2016/r_ov.jpg")
+        record_safety_scan(db_conn, sha_ov, safety_status="borderline")
+        set_safety_override(db_conn, sha_ov, approved=True, youtube_review=True)
+        set_youtube_approved(db_conn, sha_ov, approved=True)
+
+        record_safety_scan(db_conn, sha_ov, safety_status="borderline", youtube_review=False)
+        row_ov1 = get_asset(db_conn, sha_ov)
+        assert row_ov1 is not None
+        assert row_ov1["safety_status"] == "clear"
+        assert row_ov1["cloud_blocked"] == 0
+        assert row_ov1["safety_override_by_human"] == 1
+        assert row_ov1["youtube_review"] == 1
+        assert row_ov1["youtube_approved"] == 1
+
+        record_safety_scan(db_conn, sha_ov, safety_status="clear", youtube_review=False)
+        row_ov2 = get_asset(db_conn, sha_ov)
+        assert row_ov2 is not None
+        assert row_ov2["safety_status"] == "clear"
+        assert row_ov2["cloud_blocked"] == 0
+        assert row_ov2["safety_override_by_human"] == 1
+        assert row_ov2["youtube_review"] == 1
+        assert row_ov2["youtube_approved"] == 1
+
+        # Hard 'blocked' re-scan escalates and clears override & youtube_approved.
+        record_safety_scan(db_conn, sha_ov, safety_status="blocked", youtube_review=False)
+        row_ov3 = get_asset(db_conn, sha_ov)
+        assert row_ov3 is not None
+        assert row_ov3["safety_status"] == "blocked"
+        assert row_ov3["cloud_blocked"] == 1
+        assert row_ov3["safety_override_by_human"] == 0
+        assert row_ov3["youtube_review"] == 1
+        assert row_ov3["youtube_approved"] == 0
+        assert is_cloud_upload_allowed(db_conn, sha_ov) is False
+        assert is_youtube_safe_allowed(db_conn, sha_ov) is False
+
+        # Naturally clear item: re-scan preserves youtube_approved unless youtube_review flips 0->1.
+        sha_yt = "sha_rescan_yt"
+        upsert_asset_with_path(db_conn, file_sha256=sha_yt, rel_path="2016/r_yt.jpg")
+        record_safety_scan(db_conn, sha_yt, safety_status="clear", youtube_review=False)
+        set_youtube_approved(db_conn, sha_yt, approved=True)
+
+        # No new youtube_review flag -> preserves youtube_approved=1.
+        record_safety_scan(db_conn, sha_yt, safety_status="clear", youtube_review=False)
+        row_yt1 = get_asset(db_conn, sha_yt)
+        assert row_yt1 is not None
+        assert row_yt1["youtube_review"] == 0
+        assert row_yt1["youtube_approved"] == 1
+
+        # Newly flipping youtube_review 0 -> 1 resets youtube_approved to 0.
+        record_safety_scan(db_conn, sha_yt, safety_status="clear", youtube_review=True)
+        row_yt2 = get_asset(db_conn, sha_yt)
+        assert row_yt2 is not None
+        assert row_yt2["youtube_review"] == 1
+        assert row_yt2["youtube_approved"] == 0
+        assert is_youtube_safe_allowed(db_conn, sha_yt) is False
+
+        # Once re-approved, subsequent re-scans preserve youtube_approved=1.
+        set_youtube_approved(db_conn, sha_yt, approved=True)
+        record_safety_scan(db_conn, sha_yt, safety_status="clear", youtube_review=False)
+        row_yt3 = get_asset(db_conn, sha_yt)
+        assert row_yt3 is not None
+        assert row_yt3["youtube_review"] == 1
+        assert row_yt3["youtube_approved"] == 1
+        assert is_youtube_safe_allowed(db_conn, sha_yt) is True
+
+    def test_read_gates_work_on_raw_sqlite3_connection_without_row_factory(
+        self, tmp_path: Path
+    ) -> None:
+        db_file = tmp_path / "raw_gate.db"
+        conn = connect_db(db_file)
+        try:
+            init_db(conn)
+            upsert_asset_with_path(conn, file_sha256="sha_p", rel_path="2016/p.jpg")
+            upsert_asset_with_path(conn, file_sha256="sha_blk", rel_path="2016/blk.jpg")
+            record_safety_scan(conn, "sha_blk", safety_status="blocked")
+            upsert_asset_with_path(conn, file_sha256="sha_bdr", rel_path="2016/bdr.jpg")
+            record_safety_scan(conn, "sha_bdr", safety_status="borderline")
+            upsert_asset_with_path(conn, file_sha256="sha_clr", rel_path="2016/clr.jpg")
+            record_safety_scan(conn, "sha_clr", safety_status="clear", youtube_review=False)
+            upsert_asset_with_path(conn, file_sha256="sha_yt0", rel_path="2016/yt0.jpg")
+            record_safety_scan(conn, "sha_yt0", safety_status="clear", youtube_review=True)
+            upsert_asset_with_path(conn, file_sha256="sha_yt1", rel_path="2016/yt1.jpg")
+            record_safety_scan(conn, "sha_yt1", safety_status="clear", youtube_review=True)
+            set_youtube_approved(conn, "sha_yt1", approved=True)
+        finally:
+            conn.close()
+
+        raw_conn = sqlite3.connect(str(db_file))
+        try:
+            assert raw_conn.row_factory is None
+            assert is_cloud_upload_allowed(raw_conn, "sha_missing") is False
+            assert is_cloud_upload_allowed(raw_conn, "sha_p") is False
+            assert is_cloud_upload_allowed(raw_conn, "sha_blk") is False
+            assert is_cloud_upload_allowed(raw_conn, "sha_bdr") is False
+            assert is_cloud_upload_allowed(raw_conn, "sha_clr") is True
+            assert is_cloud_upload_allowed(raw_conn, "sha_yt0") is True
+            assert is_cloud_upload_allowed(raw_conn, "sha_yt1") is True
+
+            assert is_youtube_safe_allowed(raw_conn, "sha_missing") is False
+            assert is_youtube_safe_allowed(raw_conn, "sha_p") is False
+            assert is_youtube_safe_allowed(raw_conn, "sha_blk") is False
+            assert is_youtube_safe_allowed(raw_conn, "sha_bdr") is False
+            assert is_youtube_safe_allowed(raw_conn, "sha_clr") is True
+            assert is_youtube_safe_allowed(raw_conn, "sha_yt0") is False
+            assert is_youtube_safe_allowed(raw_conn, "sha_yt1") is True
+        finally:
+            raw_conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -949,6 +1366,36 @@ class TestAICache:
                 response_json={"ok": True},
                 input_tokens=-1,
             )
+        with pytest.raises(TypeError):
+            put_cached_response(
+                db_conn,
+                cache_key=key,
+                stage_name="pass_2a",
+                model_version="gemini-3.5-flash-lite",
+                input_hashes=["sha_1"],
+                response_json={"ok": True},
+                input_tokens=None,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError):
+            put_cached_response(
+                db_conn,
+                cache_key=key,
+                stage_name="pass_2a",
+                model_version="gemini-3.5-flash-lite",
+                input_hashes=["sha_1"],
+                response_json={"ok": True},
+                output_tokens=None,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError):
+            put_cached_response(
+                db_conn,
+                cache_key=key,
+                stage_name="pass_2a",
+                model_version="gemini-3.5-flash-lite",
+                input_hashes=["sha_1"],
+                response_json={"ok": True},
+                cost_usd=None,  # type: ignore[arg-type]
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -958,7 +1405,6 @@ class TestAICache:
 
 class TestConfigYAML:
     def test_profile_example_yaml_valid_and_no_forbidden_keys(self) -> None:
-        yaml = _load_yaml_module()
         profile_path = REPO_ROOT / "config" / "profile.example.yaml"
         assert profile_path.is_file()
 
@@ -980,7 +1426,6 @@ class TestConfigYAML:
         assert "archive_db" in data["archive_paths"]
 
     def test_models_yaml_exact_flex_and_lyria_settings_and_no_forbidden_keys(self) -> None:
-        yaml = _load_yaml_module()
         models_path = REPO_ROOT / "config" / "models.yaml"
         assert models_path.is_file()
 

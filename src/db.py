@@ -29,6 +29,12 @@ TZ_SOURCES: tuple[str, ...] = (
     "home_fallback",
     "undated",
 )
+# Strict descending precedence for atomic (taken_local_iso, timezone_name, tz_source) merges
+# per BUILD_BRIEF.md Sections 3–4:
+# exif_offset > gps > nearest_gps > trip > exif_local > home_fallback > undated
+_TZ_SOURCE_RANK: dict[str, int] = {
+    source: len(TZ_SOURCES) - idx for idx, source in enumerate(TZ_SOURCES)
+}
 
 
 class AssetNotFoundError(LookupError):
@@ -84,8 +90,10 @@ CREATE TABLE IF NOT EXISTS assets (
     laughter_json TEXT,
     is_vfr INTEGER NOT NULL DEFAULT 0 CHECK (is_vfr IN (0, 1)),
     is_hdr INTEGER NOT NULL DEFAULT 0 CHECK (is_hdr IN (0, 1)),
+    CHECK ((lat IS NULL) = (lon IS NULL)),
     CHECK (NOT (cloud_blocked = 1 AND safety_override_by_human = 1)),
-    CHECK (NOT (safety_status IN ('pending', 'borderline', 'blocked') AND cloud_blocked = 0))
+    CHECK (NOT (safety_status IN ('pending', 'borderline', 'blocked') AND cloud_blocked = 0)),
+    CHECK (NOT (cloud_blocked = 1 AND youtube_approved = 1))
 );
 
 CREATE TABLE IF NOT EXISTS asset_paths (
@@ -116,7 +124,7 @@ CREATE INDEX IF NOT EXISTS idx_ai_cache_stage ON ai_cache(stage_name, model_vers
 
 @contextlib.contextmanager
 def _atomic(conn: sqlite3.Connection) -> Iterator[None]:
-    """Execute a block atomically, using a SAVEPOINT if already inside a transaction."""
+    """Execute a block atomically using BEGIN IMMEDIATE (or SAVEPOINT if nested)."""
     if conn.in_transaction:
         conn.execute("SAVEPOINT _family_doc_db_op")
         try:
@@ -128,8 +136,16 @@ def _atomic(conn: sqlite3.Connection) -> Iterator[None]:
         else:
             conn.execute("RELEASE SAVEPOINT _family_doc_db_op")
     else:
-        with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
             yield
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        else:
+            if conn.in_transaction:
+                conn.commit()
 
 
 def _require_non_empty_str(value: Any, name: str) -> str:
@@ -152,9 +168,7 @@ def _to_optional_flag(value: bool | int | None, name: str) -> int | None:
     return _to_flag(value, name)
 
 
-def _validate_optional_finite_float(value: float | None, name: str) -> float | None:
-    if value is None:
-        return None
+def _validate_finite_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a finite number, got {value!r}")
     fval = float(value)
@@ -163,12 +177,76 @@ def _validate_optional_finite_float(value: float | None, name: str) -> float | N
     return fval
 
 
-def _validate_optional_int(value: int | None, name: str) -> int | None:
+def _validate_optional_finite_float(value: float | None, name: str) -> float | None:
     if value is None:
         return None
+    return _validate_finite_float(value, name)
+
+
+def _validate_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer, got {value!r}")
     return value
+
+
+def _validate_optional_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    return _validate_int(value, name)
+
+
+def _is_valid_dated_time_group(
+    taken_local_iso: str | None,
+    timezone_name: str | None,
+    tz_source: str | None,
+) -> bool:
+    if not taken_local_iso or tz_source is None or tz_source == "undated":
+        return False
+    if tz_source == "exif_local":
+        return True
+    return bool(timezone_name)
+
+
+def _merge_time_metadata(
+    existing_iso: str | None,
+    existing_tz: str | None,
+    existing_source: str | None,
+    new_iso: str | None,
+    new_tz: str | None,
+    new_source: str | None,
+) -> tuple[str | None, str | None, str | None, bool]:
+    """Merge `(taken_local_iso, timezone_name, tz_source)` atomically by `tz_source` precedence.
+
+    Returns `(taken_local_iso, timezone_name, tz_source, upgraded)` where `upgraded` is True
+    when the incoming group replaced an existing missing/`undated` or lower-precedence group.
+    """
+    if new_iso is None and new_tz is None and new_source is None:
+        return existing_iso, existing_tz, existing_source, False
+
+    existing_is_empty = (
+        existing_iso is None and existing_tz is None and existing_source is None
+    )
+    if existing_is_empty:
+        return new_iso, new_tz, new_source, True
+
+    existing_is_undated = existing_source == "undated" or (
+        existing_iso is None and existing_source is None
+    )
+
+    if new_source == "undated":
+        return existing_iso, existing_tz, existing_source, False
+
+    if new_source is None or not _is_valid_dated_time_group(new_iso, new_tz, new_source):
+        if existing_is_undated and new_iso is not None and new_source is None:
+            return new_iso, new_tz or existing_tz, existing_source, True
+        return existing_iso, existing_tz, existing_source, False
+
+    existing_rank = _TZ_SOURCE_RANK.get(existing_source, 0) if existing_source else 0
+    new_rank = _TZ_SOURCE_RANK[new_source]
+
+    if existing_is_undated or new_rank > existing_rank:
+        return new_iso, new_tz, new_source, True
+    return existing_iso, existing_tz, existing_source, False
 
 
 def _normalize_people(
@@ -207,14 +285,15 @@ def _normalize_people(
 def connect_db(db_path: str | Path) -> sqlite3.Connection:
     """Open a SQLite connection configured with WAL mode, foreign keys, and sqlite3.Row."""
     path_str = str(db_path)
-    if path_str != ":memory:" and not path_str.startswith("file:"):
+    is_uri = path_str.startswith("file:")
+    if path_str != ":memory:" and not is_uri:
         Path(path_str).parent.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(path_str)
+    conn = sqlite3.connect(path_str, uri=is_uri)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute("PRAGMA busy_timeout=5000;")
     return conn
 
 
@@ -282,9 +361,14 @@ def upsert_asset_with_path(
     """Insert or deduplicate an asset by `file_sha256` and record its `(rel_path, album)`.
 
     When re-ingesting an already-known `file_sha256`:
-    - Merges `favorited` via logical OR.
+    - Merges `favorited`, `time_conflict`, `is_vfr`, `is_hdr`, and `is_burst_primary`
+      monotonically via logical OR (never downgrades `1` to `0`).
     - Merges `people_json` as a deduplicated, sorted JSON list union.
-    - Preserves existing non-null metadata when omitted (`None`).
+    - Preserves existing non-null captured metadata (backfilling only `NULL` fields).
+    - Updates `(taken_local_iso, timezone_name, tz_source)` atomically by strict
+      `tz_source` precedence (`exif_offset > gps > nearest_gps > trip > exif_local
+      > home_fallback > undated`), and backfills `(lat, lon)` only as a complete pair
+      when existing GPS is `NULL`.
     - NEVER resets or loosens `cloud_blocked`, `safety_status`,
       `safety_override_by_human`, `youtube_review`, or `youtube_approved`.
     """
@@ -295,6 +379,10 @@ def upsert_asset_with_path(
     dur_val = _validate_optional_finite_float(duration_sec, "duration_sec")
     lat_val = _validate_optional_finite_float(lat, "lat")
     lon_val = _validate_optional_finite_float(lon, "lon")
+    if (lat_val is None) != (lon_val is None):
+        raise ValueError("lat and lon must either both be provided or both be None")
+    if tz_source is not None and tz_source not in _TZ_SOURCE_RANK:
+        raise ValueError(f"tz_source must be one of {TZ_SOURCES}, got {tz_source!r}")
     sharp_val = _validate_optional_finite_float(sharpness_score, "sharpness_score")
 
     fav_val = _to_flag(favorited, "favorited")
@@ -316,7 +404,13 @@ def upsert_asset_with_path(
             )
 
         existing = conn.execute(
-            "SELECT favorited, people_json, time_conflict FROM assets WHERE file_sha256 = ?",
+            """
+            SELECT taken_local_iso, timezone_name, tz_source, time_conflict,
+                   lat, lon, favorited, people_json, is_burst_primary,
+                   chapter_raw_id, is_vfr, is_hdr
+            FROM assets
+            WHERE file_sha256 = ?
+            """,
             (file_sha256,),
         ).fetchone()
 
@@ -392,6 +486,43 @@ def upsert_asset_with_path(
                 if tc_val is None
                 else (1 if (existing["time_conflict"] or tc_val) else 0)
             )
+            merged_vfr = (
+                existing["is_vfr"]
+                if vfr_val is None
+                else (1 if (existing["is_vfr"] or vfr_val) else 0)
+            )
+            merged_hdr = (
+                existing["is_hdr"]
+                if hdr_val is None
+                else (1 if (existing["is_hdr"] or hdr_val) else 0)
+            )
+            merged_burst_primary = (
+                existing["is_burst_primary"]
+                if burst_primary_val is None
+                else (1 if (existing["is_burst_primary"] or burst_primary_val) else 0)
+            )
+            merged_iso, merged_tz, merged_tz_source, time_upgraded = _merge_time_metadata(
+                existing["taken_local_iso"],
+                existing["timezone_name"],
+                existing["tz_source"],
+                taken_local_iso,
+                timezone_name,
+                tz_source,
+            )
+            if existing["lat"] is None and existing["lon"] is None:
+                merged_lat, merged_lon = lat_val, lon_val
+            else:
+                merged_lat, merged_lon = existing["lat"], existing["lon"]
+
+            if existing["chapter_raw_id"] is None or (
+                existing["chapter_raw_id"] == "undated_review"
+                and time_upgraded
+                and chapter_raw_id is not None
+                and chapter_raw_id != "undated_review"
+            ):
+                merged_chapter_raw_id = chapter_raw_id
+            else:
+                merged_chapter_raw_id = existing["chapter_raw_id"]
 
             # Intentionally omits cloud_blocked, safety_status,
             # safety_override_by_human, youtube_review, and youtube_approved so
@@ -399,29 +530,29 @@ def upsert_asset_with_path(
             conn.execute(
                 """
                 UPDATE assets SET
-                    year = COALESCE(?, year),
-                    media_type = COALESCE(?, media_type),
-                    companion_video_path = COALESCE(?, companion_video_path),
-                    duration_sec = COALESCE(?, duration_sec),
-                    source_type = COALESCE(?, source_type),
-                    taken_local_iso = COALESCE(?, taken_local_iso),
-                    timezone_name = COALESCE(?, timezone_name),
-                    tz_source = COALESCE(?, tz_source),
+                    year = COALESCE(year, ?),
+                    media_type = COALESCE(media_type, ?),
+                    companion_video_path = COALESCE(companion_video_path, ?),
+                    duration_sec = COALESCE(duration_sec, ?),
+                    source_type = COALESCE(source_type, ?),
+                    taken_local_iso = ?,
+                    timezone_name = ?,
+                    tz_source = ?,
                     time_conflict = ?,
-                    lat = COALESCE(?, lat),
-                    lon = COALESCE(?, lon),
+                    lat = ?,
+                    lon = ?,
                     favorited = ?,
                     people_json = ?,
-                    phash = COALESCE(?, phash),
-                    burst_group_id = COALESCE(?, burst_group_id),
-                    is_burst_primary = COALESCE(?, is_burst_primary),
-                    sharpness_score = COALESCE(?, sharpness_score),
-                    chapter_raw_id = COALESCE(?, chapter_raw_id),
-                    proxy_path = COALESCE(?, proxy_path),
-                    vad_speech_json = COALESCE(?, vad_speech_json),
-                    laughter_json = COALESCE(?, laughter_json),
-                    is_vfr = COALESCE(?, is_vfr),
-                    is_hdr = COALESCE(?, is_hdr)
+                    phash = COALESCE(phash, ?),
+                    burst_group_id = COALESCE(burst_group_id, ?),
+                    is_burst_primary = ?,
+                    sharpness_score = COALESCE(sharpness_score, ?),
+                    chapter_raw_id = ?,
+                    proxy_path = COALESCE(proxy_path, ?),
+                    vad_speech_json = COALESCE(vad_speech_json, ?),
+                    laughter_json = COALESCE(laughter_json, ?),
+                    is_vfr = ?,
+                    is_hdr = ?
                 WHERE file_sha256 = ?
                 """,
                 (
@@ -430,24 +561,24 @@ def upsert_asset_with_path(
                     companion_video_path,
                     dur_val,
                     source_type,
-                    taken_local_iso,
-                    timezone_name,
-                    tz_source,
+                    merged_iso,
+                    merged_tz,
+                    merged_tz_source,
                     merged_time_conflict,
-                    lat_val,
-                    lon_val,
+                    merged_lat,
+                    merged_lon,
                     merged_favorited,
                     merged_people_json,
                     phash,
                     burst_group_id,
-                    burst_primary_val,
+                    merged_burst_primary,
                     sharp_val,
-                    chapter_raw_id,
+                    merged_chapter_raw_id,
                     proxy_path,
                     vad_speech_json,
                     laughter_json,
-                    vfr_val,
-                    hdr_val,
+                    merged_vfr,
+                    merged_hdr,
                     file_sha256,
                 ),
             )
@@ -457,7 +588,7 @@ def upsert_asset_with_path(
             INSERT INTO asset_paths (file_sha256, rel_path, album)
             VALUES (?, ?, ?)
             ON CONFLICT(rel_path) DO UPDATE SET
-                album = COALESCE(excluded.album, asset_paths.album)
+                album = COALESCE(asset_paths.album, excluded.album)
             """,
             (file_sha256, rel_path, album),
         )
@@ -470,14 +601,19 @@ def record_safety_scan(
     safety_status: str,
     youtube_review: bool | int = False,
 ) -> None:
-    """Atomically record the two-stage local safety gate outcome for an asset.
+    """Atomically record the two-stage local safety gate outcome (monotonic fail-closed).
 
     Transitions:
-    - ``'clear'``: ``cloud_blocked = 0``, ``safety_override_by_human = 0``,
-      ``youtube_review = 0|1``, ``youtube_approved = 0``.
-    - ``'borderline'`` / ``'blocked'``: ``cloud_blocked = 1``,
-      ``safety_override_by_human = 0``, ``youtube_review = 0|1``,
-      ``youtube_approved = 0``.
+    - Never downgrades ``'blocked'`` to ``'clear'`` or ``'borderline'`` via re-scan.
+    - Never downgrades ``'borderline'`` to ``'clear'`` via automated re-scan
+      (only ``set_safety_override`` clears borderline items).
+    - Preserves ``safety_override_by_human = 1`` (and ``safety_status = 'clear'``,
+      ``cloud_blocked = 0``) when a re-scan returns ``'clear'`` or ``'borderline'``;
+      escalates to ``'blocked'`` (``cloud_blocked = 1``, ``safety_override_by_human = 0``,
+      ``youtube_approved = 0``) if a re-scan returns ``'blocked'``.
+    - Keeps ``youtube_review`` monotonic (``existing OR new``). Resets
+      ``youtube_approved = 0`` whenever ``cloud_blocked == 1`` or ``youtube_review``
+      newly flips from ``0`` to ``1``; otherwise preserves existing ``youtube_approved``.
     """
     _require_non_empty_str(file_sha256, "file_sha256")
     if safety_status not in SCAN_RESULT_STATUSES:
@@ -486,23 +622,80 @@ def record_safety_scan(
             f"got {safety_status!r}"
         )
     yt_review_val = _to_flag(youtube_review, "youtube_review")
-    cloud_blocked_val = 0 if safety_status == "clear" else 1
 
     with _atomic(conn):
-        cur = conn.execute(
+        row = conn.execute(
+            """
+            SELECT safety_status, cloud_blocked, safety_override_by_human,
+                   youtube_review, youtube_approved
+            FROM assets
+            WHERE file_sha256 = ?
+            """,
+            (file_sha256,),
+        ).fetchone()
+        if row is None:
+            raise AssetNotFoundError(f"Asset not found for file_sha256={file_sha256!r}")
+
+        existing_status: str = row["safety_status"]
+        existing_override: int = row["safety_override_by_human"]
+        existing_yt_review: int = row["youtube_review"]
+        existing_yt_approved: int = row["youtube_approved"]
+
+        if existing_status == "blocked":
+            next_status = "blocked"
+            next_cloud_blocked = 1
+            next_override = 0
+        elif existing_override == 1:
+            if safety_status == "blocked":
+                next_status = "blocked"
+                next_cloud_blocked = 1
+                next_override = 0
+            else:
+                next_status = "clear"
+                next_cloud_blocked = 0
+                next_override = 1
+        elif existing_status == "borderline":
+            if safety_status == "blocked":
+                next_status = "blocked"
+            else:
+                next_status = "borderline"
+            next_cloud_blocked = 1
+            next_override = 0
+        elif existing_status == "clear" and row["cloud_blocked"] == 1:
+            next_status = safety_status
+            next_cloud_blocked = 1
+            next_override = 0
+        else:
+            next_status = safety_status
+            next_cloud_blocked = 0 if safety_status == "clear" else 1
+            next_override = 0
+
+        next_yt_review = 1 if (existing_yt_review or yt_review_val) else 0
+        yt_review_newly_enabled = existing_yt_review == 0 and next_yt_review == 1
+        if next_cloud_blocked == 1 or yt_review_newly_enabled:
+            next_yt_approved = 0
+        else:
+            next_yt_approved = existing_yt_approved
+
+        conn.execute(
             """
             UPDATE assets
             SET safety_status = ?,
                 cloud_blocked = ?,
-                safety_override_by_human = 0,
+                safety_override_by_human = ?,
                 youtube_review = ?,
-                youtube_approved = 0
+                youtube_approved = ?
             WHERE file_sha256 = ?
             """,
-            (safety_status, cloud_blocked_val, yt_review_val, file_sha256),
+            (
+                next_status,
+                next_cloud_blocked,
+                next_override,
+                next_yt_review,
+                next_yt_approved,
+                file_sha256,
+            ),
         )
-        if cur.rowcount == 0:
-            raise AssetNotFoundError(f"Asset not found for file_sha256={file_sha256!r}")
 
 
 def set_safety_override(
@@ -517,8 +710,9 @@ def set_safety_override(
     - ``approved=True`` is permitted only for ``'borderline'`` items (or
       idempotently for an item already cleared by human override). It sets
       ``safety_override_by_human = 1``, ``cloud_blocked = 0``, and
-      ``safety_status = 'clear'``. Attempting to approve a missing, ``pending``,
-      or high-confidence ``blocked`` row raises an error.
+      ``safety_status = 'clear'`` (and explicitly resets ``youtube_approved = 0``
+      when transitioning from ``'borderline'``). Attempting to approve a missing,
+      ``pending``, or high-confidence ``blocked`` row raises an error.
     - ``approved=False`` fails closed: sets ``safety_override_by_human = 0``,
       ``cloud_blocked = 1``, ``safety_status = 'blocked'``, and
       ``youtube_approved = 0``.
@@ -553,9 +747,10 @@ def set_safety_override(
                 )
 
             next_yt_review = row["youtube_review"] if yt_review_opt is None else yt_review_opt
-            next_yt_approved = (
-                0 if (next_yt_review == 1 and row["youtube_review"] == 0) else row["youtube_approved"]
-            )
+            if is_borderline or (next_yt_review == 1 and row["youtube_review"] == 0):
+                next_yt_approved = 0
+            else:
+                next_yt_approved = row["youtube_approved"]
             conn.execute(
                 """
                 UPDATE assets
@@ -606,16 +801,32 @@ def set_youtube_approved(
         if row is None:
             raise AssetNotFoundError(f"Asset not found for file_sha256={file_sha256!r}")
 
-        if approved_val == 1 and (row["cloud_blocked"] != 0 or row["safety_status"] != "clear"):
-            raise ValueError(
-                f"Cannot set youtube_approved=1 when cloud_blocked={row['cloud_blocked']} "
-                f"and safety_status={row['safety_status']!r}"
+        if approved_val == 1:
+            if row["cloud_blocked"] != 0 or row["safety_status"] != "clear":
+                raise ValueError(
+                    f"Cannot set youtube_approved=1 when cloud_blocked={row['cloud_blocked']} "
+                    f"and safety_status={row['safety_status']!r}"
+                )
+            cur = conn.execute(
+                """
+                UPDATE assets
+                SET youtube_approved = 1
+                WHERE file_sha256 = ?
+                  AND cloud_blocked = 0
+                  AND safety_status = 'clear'
+                """,
+                (file_sha256,),
             )
-
-        conn.execute(
-            "UPDATE assets SET youtube_approved = ? WHERE file_sha256 = ?",
-            (approved_val, file_sha256),
-        )
+            if cur.rowcount != 1:
+                raise ValueError(
+                    f"Cannot set youtube_approved=1 for file_sha256={file_sha256!r}: "
+                    "asset is no longer cloud-cleared"
+                )
+        else:
+            conn.execute(
+                "UPDATE assets SET youtube_approved = 0 WHERE file_sha256 = ?",
+                (file_sha256,),
+            )
 
 
 def is_cloud_upload_allowed(conn: sqlite3.Connection, file_sha256: str) -> bool:
@@ -624,6 +835,7 @@ def is_cloud_upload_allowed(conn: sqlite3.Connection, file_sha256: str) -> bool:
     Returns True ONLY if the asset exists in `archive.db` AND
     `cloud_blocked == 0` AND `safety_status == 'clear'`. Missing rows,
     `pending`, `borderline`, and `blocked` all return False.
+    Uses positional row indexing so raw `sqlite3.connect` handles work safely.
     """
     if not isinstance(file_sha256, str) or not file_sha256:
         return False
@@ -633,7 +845,7 @@ def is_cloud_upload_allowed(conn: sqlite3.Connection, file_sha256: str) -> bool:
     ).fetchone()
     if row is None:
         return False
-    return bool(row["cloud_blocked"] == 0 and row["safety_status"] == "clear")
+    return bool(row[0] == 0 and row[1] == "clear")
 
 
 def is_youtube_safe_allowed(conn: sqlite3.Connection, file_sha256: str) -> bool:
@@ -641,6 +853,7 @@ def is_youtube_safe_allowed(conn: sqlite3.Connection, file_sha256: str) -> bool:
 
     Returns True ONLY if `is_cloud_upload_allowed` holds AND
     (`youtube_review == 0` OR `youtube_approved == 1`).
+    Uses positional row indexing so raw `sqlite3.connect` handles work safely.
     """
     if not isinstance(file_sha256, str) or not file_sha256:
         return False
@@ -654,9 +867,9 @@ def is_youtube_safe_allowed(conn: sqlite3.Connection, file_sha256: str) -> bool:
     ).fetchone()
     if row is None:
         return False
-    if row["cloud_blocked"] != 0 or row["safety_status"] != "clear":
+    if row[0] != 0 or row[1] != "clear":
         return False
-    return bool(row["youtube_review"] == 0 or row["youtube_approved"] == 1)
+    return bool(row[2] == 0 or row[3] == 1)
 
 
 def compute_input_set_hash(input_hashes: Sequence[str]) -> str:
@@ -664,6 +877,10 @@ def compute_input_set_hash(input_hashes: Sequence[str]) -> str:
 
     Preserves exact ordering and unambiguous element boundaries. Rejects empty
     sequences, bare strings/bytes, and empty/non-string items.
+
+    All callers (including single-file steps) MUST pass ``[file_sha256]`` through
+    ``compute_input_set_hash`` rather than substituting a raw ``file_sha256`` so
+    single-item and multi-item cache keys share one canonical format.
     """
     if isinstance(input_hashes, (str, bytes)):
         raise TypeError("input_hashes must be a sequence of strings, not a bare string/bytes")
@@ -760,16 +977,14 @@ def put_cached_response(
     else:
         raise TypeError("response_json must be a JSON string, dict, or list")
 
-    in_tok = _validate_optional_int(input_tokens, "input_tokens")
-    out_tok = _validate_optional_int(output_tokens, "output_tokens")
-    assert in_tok is not None and out_tok is not None
+    in_tok = _validate_int(input_tokens, "input_tokens")
+    out_tok = _validate_int(output_tokens, "output_tokens")
     if in_tok < 0:
         raise ValueError(f"input_tokens must be >= 0, got {in_tok}")
     if out_tok < 0:
         raise ValueError(f"output_tokens must be >= 0, got {out_tok}")
 
-    cost_val = _validate_optional_finite_float(cost_usd, "cost_usd")
-    assert cost_val is not None
+    cost_val = _validate_finite_float(cost_usd, "cost_usd")
     if cost_val < 0.0:
         raise ValueError(f"cost_usd must be >= 0.0, got {cost_val}")
 
