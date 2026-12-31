@@ -7,11 +7,10 @@ BUILD_BRIEF.md (v2.3 Final).
 
 from __future__ import annotations
 
-import math
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 SCHEMA_VERSION: Literal["2.3"] = "2.3"
 VIDEO_DURATION_TOLERANCE_SEC = 0.05
@@ -71,6 +70,13 @@ class TransitionOut(StrictModel):
         return self
 
 
+def _transition_overlap_sec(transition: TransitionOut | None) -> float:
+    """Return overlap seconds contributed by a transition (cross_dissolve only)."""
+    if transition is not None and transition.type == "cross_dissolve":
+        return transition.duration_sec
+    return 0.0
+
+
 class ClipCandidate(StrictModel):
     """Media asset specification shared by primary clips, alternates, and substitutes."""
 
@@ -82,22 +88,26 @@ class ClipCandidate(StrictModel):
     end_sec: float | None = None
     duration_sec: float = Field(gt=0.0)
     # Fail-closed privacy defaults matching BUILD_BRIEF.md Section 2
-    cloud_blocked: bool = True
-    safety_override_by_human: bool = False
-    youtube_review: bool = False
-    youtube_approved: bool = False
+    cloud_blocked: StrictBool = True
+    safety_override_by_human: StrictBool = False
+    youtube_review: StrictBool = False
+    youtube_approved: StrictBool = False
     export_scope: ExportScope = "local_only"
     ducking_intervals_sec: list[tuple[float, float]] = Field(default_factory=list)
-    isolate_vocals_demucs: bool = False
+    isolate_vocals_demucs: StrictBool = False
 
     @model_validator(mode="after")
     def _validate_candidate_invariants(self) -> ClipCandidate:
-        # Invariant 2: cloud_blocked without human override forces local_only.
-        if self.cloud_blocked and not self.safety_override_by_human:
-            if self.export_scope != "local_only":
-                raise ValueError(
-                    "cloud_blocked=True without safety_override_by_human=True requires export_scope='local_only'"
-                )
+        # Invariant 2: human approval clears cloud_blocked to False; cloud_blocked=True
+        # with safety_override_by_human=True is contradictory, and cloud_blocked=True
+        # always forces export_scope='local_only'.
+        if self.cloud_blocked and self.safety_override_by_human:
+            raise ValueError(
+                "cloud_blocked=True with safety_override_by_human=True is contradictory; "
+                "human approval must clear cloud_blocked to False"
+            )
+        if self.cloud_blocked and self.export_scope != "local_only":
+            raise ValueError("cloud_blocked=True requires export_scope='local_only'")
 
         # Invariant 3: unapproved youtube_review forces local_only.
         if self.youtube_review and not self.youtube_approved:
@@ -137,8 +147,6 @@ class ClipCandidate(StrictModel):
 
         # Invariant 7: ducking intervals within [0, duration_sec].
         for start, end in self.ducking_intervals_sec:
-            if not (math.isfinite(start) and math.isfinite(end)):
-                raise ValueError("ducking_intervals_sec values must be finite")
             if not (0.0 <= start < end <= self.duration_sec):
                 raise ValueError(
                     f"ducking interval [{start}, {end}] must satisfy 0.0 <= s < e <= duration_sec ({self.duration_sec})"
@@ -153,7 +161,7 @@ class StoryboardClip(ClipCandidate):
     slot_id: str = Field(min_length=1)
     transition_out: TransitionOut | None = None
     lower_third: str | None = None
-    approved: bool = False
+    approved: StrictBool = False
     youtube_safe_substitute: ClipCandidate | None = None
     alternates: list[ClipCandidate] = Field(default_factory=list)
 
@@ -182,11 +190,6 @@ class StoryboardClip(ClipCandidate):
             if sub.export_scope != "both":
                 raise ValueError(
                     f"slot '{self.slot_id}' youtube_safe_substitute must have export_scope='both'"
-                )
-            if sub.youtube_review and not sub.youtube_approved:
-                raise ValueError(
-                    f"slot '{self.slot_id}' youtube_safe_substitute must satisfy "
-                    "youtube_review=False or youtube_approved=True"
                 )
             if (
                 self.transition_out is not None
@@ -232,7 +235,7 @@ class Chapter(StrictModel):
     location_label: str = ""
     source_cluster_ids: list[str] = Field(default_factory=list)
     title_card_sec: float = Field(default=3.0, ge=0.0)
-    approved: bool = False
+    approved: StrictBool = False
     voiceovers: list[Voiceover] = Field(default_factory=list)
     clips: list[StoryboardClip] = Field(min_length=1)
 
@@ -247,41 +250,39 @@ class Chapter(StrictModel):
                     f"'{vo.anchor_slot_id}' in chapter '{self.chapter_id}'"
                 )
 
-        # Invariant 9 (adjacent clip transitions and non-overlapping transition bounds within chapter).
+        # Invariant 9 (adjacent cross_dissolve overlap bounds within chapter;
+        # fade_to_black and cut have 0 overlap and do not count toward 3-way overlap).
         for idx, curr in enumerate(self.clips):
-            prev_out = (
-                self.clips[idx - 1].transition_out.duration_sec
-                if idx > 0 and self.clips[idx - 1].transition_out is not None
-                else 0.0
+            prev_overlap = (
+                _transition_overlap_sec(self.clips[idx - 1].transition_out) if idx > 0 else 0.0
             )
-            curr_out = curr.transition_out.duration_sec if curr.transition_out is not None else 0.0
-            if prev_out + curr_out > curr.duration_sec + FLOAT_EPSILON:
+            curr_overlap = _transition_overlap_sec(curr.transition_out)
+            if prev_overlap + curr_overlap > curr.duration_sec + FLOAT_EPSILON:
                 raise ValueError(
                     f"slot '{curr.slot_id}' incoming + outgoing transitions "
-                    f"({prev_out + curr_out}) exceed duration_sec ({curr.duration_sec})"
+                    f"({prev_overlap + curr_overlap}) exceed duration_sec ({curr.duration_sec})"
                 )
             if curr.youtube_safe_substitute is not None:
                 sub_dur = curr.youtube_safe_substitute.duration_sec
-                if prev_out + curr_out > sub_dur + FLOAT_EPSILON:
+                if prev_overlap + curr_overlap > sub_dur + FLOAT_EPSILON:
                     raise ValueError(
                         f"slot '{curr.slot_id}' incoming + outgoing transitions "
-                        f"({prev_out + curr_out}) exceed youtube_safe_substitute "
+                        f"({prev_overlap + curr_overlap}) exceed youtube_safe_substitute "
                         f"duration_sec ({sub_dur})"
                     )
-            if idx + 1 < len(self.clips) and curr.transition_out is not None:
+            if idx + 1 < len(self.clips) and curr_overlap > 0.0:
                 nxt = self.clips[idx + 1]
-                t_dur = curr.transition_out.duration_sec
-                if t_dur >= nxt.duration_sec:
+                if curr_overlap >= nxt.duration_sec:
                     raise ValueError(
                         f"slot '{curr.slot_id}' transition_out.duration_sec "
-                        f"({t_dur}) must be strictly less than "
+                        f"({curr_overlap}) must be strictly less than "
                         f"next slot '{nxt.slot_id}' duration_sec ({nxt.duration_sec})"
                     )
                 if nxt.youtube_safe_substitute is not None:
                     nxt_sub_dur = nxt.youtube_safe_substitute.duration_sec
-                    if t_dur >= nxt_sub_dur:
+                    if curr_overlap >= nxt_sub_dur:
                         raise ValueError(
-                            f"slot '{curr.slot_id}' transition_out.duration_sec ({t_dur}) "
+                            f"slot '{curr.slot_id}' transition_out.duration_sec ({curr_overlap}) "
                             f"must be strictly less than next slot '{nxt.slot_id}' "
                             f"youtube_safe_substitute duration_sec ({nxt_sub_dur})"
                         )
@@ -320,6 +321,23 @@ class Storyboard(StrictModel):
         seen_slot_ids: set[str] = set()
         seen_vo_ids: set[str] = set()
         seen_track_ids: set[str] = set()
+        asset_safety_flags: dict[str, tuple[bool, bool, bool, bool]] = {}
+
+        def _check_asset_safety_consistency(candidate: ClipCandidate, context: str) -> None:
+            flags = (
+                candidate.cloud_blocked,
+                candidate.safety_override_by_human,
+                candidate.youtube_review,
+                candidate.youtube_approved,
+            )
+            existing = asset_safety_flags.get(candidate.asset_id)
+            if existing is None:
+                asset_safety_flags[candidate.asset_id] = flags
+            elif existing != flags:
+                raise ValueError(
+                    f"inconsistent safety flags for asset_id '{candidate.asset_id}' at "
+                    f"{context}: expected {existing}, got {flags}"
+                )
 
         for chapter in self.chapters:
             if chapter.chapter_id in seen_chapter_ids:
@@ -335,6 +353,18 @@ class Storyboard(StrictModel):
                 if clip.slot_id in seen_slot_ids:
                     raise ValueError(f"duplicate slot_id '{clip.slot_id}'")
                 seen_slot_ids.add(clip.slot_id)
+
+                _check_asset_safety_consistency(clip, f"slot '{clip.slot_id}'")
+                if clip.youtube_safe_substitute is not None:
+                    _check_asset_safety_consistency(
+                        clip.youtube_safe_substitute,
+                        f"slot '{clip.slot_id}' youtube_safe_substitute",
+                    )
+                for alt_idx, alt in enumerate(clip.alternates):
+                    _check_asset_safety_consistency(
+                        alt,
+                        f"slot '{clip.slot_id}' alternates[{alt_idx}]",
+                    )
 
                 # Invariant 4: local_only slots require a clean youtube_safe_substitute
                 # whenever youtube_safe is in cuts.
@@ -355,12 +385,22 @@ class Storyboard(StrictModel):
                         f"soundtrack track '{track.track_id}' references unknown chapter_id '{cid}'"
                     )
 
-        # Invariant 9 across chapter boundaries (within-chapter checks run in Chapter).
+        # Final clip of the final chapter cannot cross-dissolve into nothing.
+        final_clip = self.chapters[-1].clips[-1]
+        if (
+            final_clip.transition_out is not None
+            and final_clip.transition_out.type == "cross_dissolve"
+        ):
+            raise ValueError(
+                f"final slot '{final_clip.slot_id}' cannot have a cross_dissolve transition_out"
+            )
+
+        # Invariant 9 across chapter boundaries (cross_dissolve only; within-chapter checks run in Chapter).
         for ch_idx in range(len(self.chapters) - 1):
             last_clip = self.chapters[ch_idx].clips[-1]
-            if last_clip.transition_out is None:
+            t_dur = _transition_overlap_sec(last_clip.transition_out)
+            if t_dur == 0.0:
                 continue
-            t_dur = last_clip.transition_out.duration_sec
             next_ch = self.chapters[ch_idx + 1]
             if next_ch.title_card_sec > 0.0:
                 if t_dur >= next_ch.title_card_sec:
@@ -385,9 +425,7 @@ class Storyboard(StrictModel):
                             f"must be strictly less than next slot '{nxt.slot_id}' "
                             f"youtube_safe_substitute duration_sec ({nxt_sub_dur})"
                         )
-                nxt_out = (
-                    nxt.transition_out.duration_sec if nxt.transition_out is not None else 0.0
-                )
+                nxt_out = _transition_overlap_sec(nxt.transition_out)
                 if t_dur + nxt_out > nxt.duration_sec + FLOAT_EPSILON:
                     raise ValueError(
                         f"slot '{nxt.slot_id}' incoming + outgoing transitions "
@@ -423,7 +461,7 @@ class YouTubeChapterMarker(StrictModel):
     chapter_id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     start_frame: int = Field(ge=0)
-    timestamp_str: str = Field(min_length=4)
+    timestamp_str: str = Field(min_length=5)
 
     @field_validator("timestamp_str")
     @classmethod
@@ -445,6 +483,13 @@ class ManifestTransition(StrictModel):
         if self.type == "cut" and self.frames != 0:
             raise ValueError("cut transition must have frames == 0")
         return self
+
+
+def _manifest_transition_overlap_frames(transition: ManifestTransition | None) -> int:
+    """Return overlap frames contributed by a transition (cross_dissolve only)."""
+    if transition is not None and transition.type == "cross_dissolve":
+        return transition.frames
+    return 0
 
 
 class VisualTrackBase(StrictModel):
@@ -480,10 +525,13 @@ class VisualTrackBase(StrictModel):
                 f"visual item '{self.item_id}' transition_out.frames ({out_frames}) "
                 f"must be strictly less than duration_frames ({self.duration_frames})"
             )
-        if in_frames + out_frames > self.duration_frames:
+        # Only cross_dissolve contributes to 3-way clip overlap.
+        in_overlap = _manifest_transition_overlap_frames(self.transition_in)
+        out_overlap = _manifest_transition_overlap_frames(self.transition_out)
+        if in_overlap + out_overlap > self.duration_frames:
             raise ValueError(
                 f"visual item '{self.item_id}' transition_in + transition_out "
-                f"({in_frames + out_frames}) exceeds duration_frames ({self.duration_frames})"
+                f"({in_overlap + out_overlap}) exceeds duration_frames ({self.duration_frames})"
             )
         return self
 
@@ -511,10 +559,12 @@ class ClipTrackItem(VisualTrackBase):
     source_out_sec: float | None = None
     lower_third: str | None = None
     # Manifest Invariant 5: all clips must render muted in Remotion.
-    muted_in_remotion: Literal[True] = True
+    muted_in_remotion: StrictBool = True
 
     @model_validator(mode="after")
     def _validate_clip_track_invariants(self) -> ClipTrackItem:
+        if not self.muted_in_remotion:
+            raise ValueError(f"clip item '{self.item_id}' must have muted_in_remotion=True")
         if self.media_type == "video":
             if self.treatment != "trim":
                 raise ValueError(f"video item '{self.item_id}' requires treatment='trim'")
@@ -615,7 +665,7 @@ class ClipAudioEvent(TimedAudioEventBase):
     pre_norm_lufs: float = Field(default=-18.0, lt=0.0)
     fade_in_sec: float = Field(default=0.25, ge=0.0)
     fade_out_sec: float = Field(default=0.25, ge=0.0)
-    isolate_vocals_demucs: bool = False
+    isolate_vocals_demucs: StrictBool = False
     speech_or_laughter_timeline_sec: list[tuple[float, float]] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -708,26 +758,42 @@ class TimelineManifest(StrictModel):
                 f"total_frames / fps ({expected_total_sec}) within {TIMELINE_SEC_TOLERANCE_SEC}s"
             )
 
-        # Unique item_ids and Manifest Invariant 2 (adjacent transition overlap math).
+        # Unique item_ids, contiguous chapters, video source-span check, and
+        # Manifest Invariant 2 (adjacent transition overlap math: cross_dissolve only).
         track_by_id: dict[str, VisualTrackItem] = {}
-        track_chapter_ids: set[str] = set()
+        chapter_first_start: dict[str, int] = {}
+        closed_chapters: set[str] = set()
+        current_chapter: str | None = None
         for idx, item in enumerate(tracks):
             if item.item_id in track_by_id:
                 raise ValueError(f"duplicate visual_tracks item_id '{item.item_id}'")
             track_by_id[item.item_id] = item
-            track_chapter_ids.add(item.chapter_id)
+
+            if item.chapter_id != current_chapter:
+                if item.chapter_id in closed_chapters:
+                    raise ValueError(
+                        f"visual_tracks chapters must be contiguous; chapter_id "
+                        f"'{item.chapter_id}' reappears at item '{item.item_id}'"
+                    )
+                if current_chapter is not None:
+                    closed_chapters.add(current_chapter)
+                current_chapter = item.chapter_id
+                chapter_first_start[item.chapter_id] = item.timeline_start_frame
+
+            if item.kind == "clip" and item.media_type == "video":
+                assert item.source_in_sec is not None and item.source_out_sec is not None
+                expected_video_frames = (item.source_out_sec - item.source_in_sec) * self.fps
+                if abs(expected_video_frames - item.duration_frames) > 1.0 + FLOAT_EPSILON:
+                    raise ValueError(
+                        f"video item '{item.item_id}' source span "
+                        f"({item.source_out_sec - item.source_in_sec}s == {expected_video_frames} "
+                        f"frames at {self.fps} fps) must match duration_frames "
+                        f"({item.duration_frames}) within 1.0 frame"
+                    )
 
             if idx > 0:
                 prev = tracks[idx - 1]
-                overlap = prev.transition_out.frames if prev.transition_out is not None else 0
-                expected_start = prev.timeline_end_frame - overlap
-                if item.timeline_start_frame != expected_start:
-                    raise ValueError(
-                        f"visual item '{item.item_id}' timeline_start_frame "
-                        f"({item.timeline_start_frame}) must equal previous item "
-                        f"'{prev.item_id}' timeline_end_frame ({prev.timeline_end_frame}) "
-                        f"- overlap ({overlap}) == {expected_start}"
-                    )
+                overlap = _manifest_transition_overlap_frames(prev.transition_out)
                 if overlap > 0:
                     assert prev.transition_out is not None
                     if item.transition_in is None or item.transition_in.frames != overlap:
@@ -742,13 +808,26 @@ class TimelineManifest(StrictModel):
                             f"'{prev.item_id}' transition_out.type ('{prev.transition_out.type}')"
                         )
                 else:
-                    if item.transition_in is not None and item.transition_in.frames > 0:
-                        raise ValueError(
-                            f"visual item '{item.item_id}' has transition_in.frames > 0 "
-                            f"despite zero overlap from '{prev.item_id}'"
+                    if item.transition_in is not None and item.transition_in.type == "cross_dissolve":
+                        prev_type = (
+                            prev.transition_out.type if prev.transition_out is not None else "None"
                         )
+                        raise ValueError(
+                            f"visual item '{item.item_id}' has transition_in.type "
+                            f"('cross_dissolve') despite zero overlap from '{prev.item_id}' "
+                            f"(transition_out={prev_type})"
+                        )
+                expected_start = prev.timeline_end_frame - overlap
+                if item.timeline_start_frame != expected_start:
+                    raise ValueError(
+                        f"visual item '{item.item_id}' timeline_start_frame "
+                        f"({item.timeline_start_frame}) must equal previous item "
+                        f"'{prev.item_id}' timeline_end_frame ({prev.timeline_end_frame}) "
+                        f"- overlap ({overlap}) == {expected_start}"
+                    )
 
-        # Chapter marker ordering, bounds, uniqueness, chapter existence, and timestamp alignment.
+        # Chapter marker ordering, bounds, uniqueness, chapter existence, exact start_frame
+        # alignment with visual_tracks, and floor timestamp alignment.
         if self.youtube_chapters and self.youtube_chapters[0].start_frame != 0:
             raise ValueError(
                 f"first youtube_chapters marker '{self.youtube_chapters[0].chapter_id}' "
@@ -762,7 +841,7 @@ class TimelineManifest(StrictModel):
             if marker.chapter_id in seen_marker_chapters:
                 raise ValueError(f"duplicate youtube_chapters chapter_id '{marker.chapter_id}'")
             seen_marker_chapters.add(marker.chapter_id)
-            if marker.chapter_id not in track_chapter_ids:
+            if marker.chapter_id not in chapter_first_start:
                 raise ValueError(
                     f"youtube_chapters marker '{marker.chapter_id}' does not match any "
                     "chapter_id in visual_tracks"
@@ -776,6 +855,13 @@ class TimelineManifest(StrictModel):
                 raise ValueError(
                     "youtube_chapters markers must have strictly ascending start_frame values"
                 )
+            expected_chapter_start = chapter_first_start[marker.chapter_id]
+            if marker.start_frame != expected_chapter_start:
+                raise ValueError(
+                    f"youtube_chapters marker '{marker.chapter_id}' start_frame "
+                    f"({marker.start_frame}) must equal chapter's first visual track "
+                    f"timeline_start_frame ({expected_chapter_start})"
+                )
             ts_sec = _parse_timestamp_sec(marker.timestamp_str)
             expected_sec = marker.start_frame // self.fps
             if ts_sec != expected_sec:
@@ -786,8 +872,13 @@ class TimelineManifest(StrictModel):
                 )
             prev_marker_frame = marker.start_frame
 
-        # Manifest Invariant 4: all audio event frame/second alignment + clip_audio_events match.
+        # Manifest Invariant 4: all audio event bounds, frame/second alignment + clip_audio_events match.
         def _check_event_alignment(event: TimedAudioEventBase, label: str) -> None:
+            if event.timeline_end_frame > self.total_frames:
+                raise ValueError(
+                    f"{label} timeline_end_frame ({event.timeline_end_frame}) must be "
+                    f"<= total_frames ({self.total_frames})"
+                )
             exp_start = event.timeline_start_frame / self.fps
             exp_end = event.timeline_end_frame / self.fps
             if (

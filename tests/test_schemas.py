@@ -223,9 +223,9 @@ def _canonical_manifest_dict() -> dict[str, Any]:
                     "audio_path": "context/2016_ch01_memo.m4a",
                     "pre_norm_lufs": -16.0,
                     "timeline_start_frame": 90,
-                    "timeline_end_frame": 516,
+                    "timeline_end_frame": 360,
                     "timeline_start_sec": 3.0,
-                    "timeline_end_sec": 17.2,
+                    "timeline_end_sec": 12.0,
                 }
             ],
             "clip_audio_events": [
@@ -329,14 +329,28 @@ class TestStoryboardSchema:
         with pytest.raises(ValidationError, match="cloud_blocked"):
             Storyboard.model_validate(data)
 
-    def test_cloud_blocked_with_human_override_allows_both_scope(self) -> None:
+    @pytest.mark.parametrize("export_scope", ["local_only", "both"])
+    def test_cloud_blocked_with_human_override_contradiction_rejected(
+        self, export_scope: str
+    ) -> None:
         data = _canonical_storyboard_dict()
         clip = data["chapters"][0]["clips"][0]
         clip["cloud_blocked"] = True
         clip["safety_override_by_human"] = True
+        clip["export_scope"] = export_scope
+        with pytest.raises(ValidationError, match="contradictory"):
+            Storyboard.model_validate(data)
+
+    def test_cloud_unblocked_with_human_override_allows_both_scope(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][0]
+        clip["cloud_blocked"] = False
+        clip["safety_override_by_human"] = True
         clip["export_scope"] = "both"
         clip["youtube_safe_substitute"] = None
         sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[0].cloud_blocked is False
+        assert sb.chapters[0].clips[0].safety_override_by_human is True
         assert sb.chapters[0].clips[0].export_scope == "both"
 
     def test_alternate_cloud_blocked_without_override_cannot_be_both(self) -> None:
@@ -866,6 +880,175 @@ class TestStoryboardSchema:
         sb = Storyboard.model_validate(data)
         assert sb.chapters[0].clips[1].duration_sec == 0.3
 
+    def test_clip_candidate_cloud_blocked_with_human_override_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="contradictory"):
+            ClipCandidate(
+                asset_id="sha256_contra",
+                media_type="photo",
+                treatment="ken_burns",
+                duration_sec=3.0,
+                cloud_blocked=True,
+                safety_override_by_human=True,
+                export_scope="local_only",
+            )
+
+    @pytest.mark.parametrize(
+        ("prev_type", "mid_type"),
+        [
+            ("fade_to_black", "cross_dissolve"),
+            ("cross_dissolve", "fade_to_black"),
+            ("fade_to_black", "fade_to_black"),
+        ],
+    )
+    def test_storyboard_fade_to_black_does_not_count_toward_three_way_overlap(
+        self, prev_type: str, mid_type: str
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        clip3 = copy.deepcopy(data["chapters"][0]["clips"][1])
+        clip3["slot_id"] = "ch01_003"
+        clip3["asset_id"] = "sha256_clip3"
+        data["chapters"][0]["clips"].append(clip3)
+        # Middle clip is 2.0s; 1.2 + 1.2 = 2.4 > 2.0, but fade_to_black contributes 0 overlap
+        data["chapters"][0]["clips"][0]["transition_out"] = {
+            "type": prev_type,
+            "duration_sec": 1.2,
+        }
+        mid = data["chapters"][0]["clips"][1]
+        mid["start_sec"] = 0.0
+        mid["end_sec"] = 2.0
+        mid["duration_sec"] = 2.0
+        mid["ducking_intervals_sec"] = []
+        mid["transition_out"] = {"type": mid_type, "duration_sec": 1.2}
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[1].duration_sec == 2.0
+
+    def test_storyboard_fade_to_black_longer_than_next_clip_accepted(self) -> None:
+        data = _canonical_storyboard_dict()
+        # clip 0 is 4.0s (sub 3.5s), fade_to_black 3.0s < 3.5s, next clip is 2.0s (no overlap)
+        data["chapters"][0]["clips"][0]["transition_out"] = {
+            "type": "fade_to_black",
+            "duration_sec": 3.0,
+        }
+        c1 = data["chapters"][0]["clips"][1]
+        c1["start_sec"] = 0.0
+        c1["end_sec"] = 2.0
+        c1["duration_sec"] = 2.0
+        c1["ducking_intervals_sec"] = []
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[0].transition_out is not None
+        assert sb.chapters[0].clips[0].transition_out.type == "fade_to_black"
+
+    def test_storyboard_fade_to_black_ge_own_duration_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1]["transition_out"] = {
+            "type": "fade_to_black",
+            "duration_sec": 6.8,
+        }
+        with pytest.raises(ValidationError, match="transition_out.duration_sec"):
+            Storyboard.model_validate(data)
+
+    def test_storyboard_trailing_cross_dissolve_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1]["transition_out"] = {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5,
+        }
+        with pytest.raises(ValidationError, match="final slot.*cross_dissolve"):
+            Storyboard.model_validate(data)
+
+    @pytest.mark.parametrize(
+        "trailing_transition",
+        [
+            {"type": "fade_to_black", "duration_sec": 0.5},
+            {"type": "cut", "duration_sec": 0.0},
+        ],
+    )
+    def test_storyboard_trailing_fade_to_black_and_cut_accepted(
+        self, trailing_transition: dict[str, Any]
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1]["transition_out"] = trailing_transition
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[1].transition_out is not None
+        assert sb.chapters[0].clips[1].transition_out.type == trailing_transition["type"]
+
+    def test_storyboard_conflicting_safety_flags_between_primaries_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        c0, c1 = data["chapters"][0]["clips"]
+        # Same asset_id as c0 (cloud_blocked=True) on c1 (cloud_blocked=False)
+        c1["asset_id"] = c0["asset_id"]
+        with pytest.raises(ValidationError, match="inconsistent safety flags"):
+            Storyboard.model_validate(data)
+
+    def test_storyboard_conflicting_safety_flags_between_primary_and_substitute_rejected(
+        self,
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        c0, c1 = data["chapters"][0]["clips"]
+        # c1 has youtube_approved=False while c0's substitute has youtube_approved=True
+        c1["asset_id"] = c0["youtube_safe_substitute"]["asset_id"]
+        with pytest.raises(ValidationError, match="inconsistent safety flags"):
+            Storyboard.model_validate(data)
+
+    def test_storyboard_conflicting_safety_flags_between_primary_and_alternate_rejected(
+        self,
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        c0, c1 = data["chapters"][0]["clips"]
+        # c1 has youtube_review=False, youtube_approved=False while c0 alternate has youtube_approved=True
+        c1["asset_id"] = c0["alternates"][0]["asset_id"]
+        with pytest.raises(ValidationError, match="inconsistent safety flags"):
+            Storyboard.model_validate(data)
+
+    def test_storyboard_consistent_safety_flags_same_asset_id_accepted(self) -> None:
+        data = _canonical_storyboard_dict()
+        c0, c1 = data["chapters"][0]["clips"]
+        c1["asset_id"] = c0["alternates"][0]["asset_id"]
+        c1["youtube_approved"] = c0["alternates"][0]["youtube_approved"]
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[1].asset_id == c0["alternates"][0]["asset_id"]
+
+    @pytest.mark.parametrize("bad_float", [float("nan"), float("inf"), float("-inf")])
+    def test_storyboard_nan_and_inf_floats_rejected(self, bad_float: float) -> None:
+        data = _canonical_storyboard_dict()
+        data["target_duration_sec"] = bad_float
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data)
+
+        data2 = _canonical_storyboard_dict()
+        data2["chapters"][0]["clips"][1]["ducking_intervals_sec"] = [[0.0, bad_float]]
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data2)
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "cloud_blocked",
+            "safety_override_by_human",
+            "youtube_review",
+            "youtube_approved",
+            "approved",
+            "isolate_vocals_demucs",
+        ],
+    )
+    @pytest.mark.parametrize("bad_bool", ["no", 1])
+    def test_storyboard_clip_strict_bool_rejects_non_bools(
+        self, field: str, bad_bool: Any
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1][field] = bad_bool
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data)
+
+    @pytest.mark.parametrize("bad_bool", ["no", 1])
+    def test_storyboard_chapter_approved_strict_bool_rejects_non_bools(
+        self, bad_bool: Any
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["approved"] = bad_bool
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data)
+
 
 # ---------------------------------------------------------------------------
 # Schema 2: TimelineManifest tests
@@ -954,7 +1137,7 @@ class TestTimelineManifestSchema:
 
     def test_voiceover_event_sec_drift_rejected(self) -> None:
         data = _canonical_manifest_dict()
-        data["audio_plan"]["voiceover_events"][0]["timeline_end_sec"] = 17.25
+        data["audio_plan"]["voiceover_events"][0]["timeline_end_sec"] = 12.05
         with pytest.raises(ValidationError, match="timeline_end_sec"):
             TimelineManifest.model_validate(data)
 
@@ -1076,6 +1259,8 @@ class TestTimelineManifestSchema:
         ev["timeline_start_sec"] = round(90 / 30, 6)
         ev["timeline_end_sec"] = round(294 / 30, 6)
         ev["speech_or_laughter_timeline_sec"] = [[4.0, 6.0]]
+        data["audio_plan"]["voiceover_events"][0]["timeline_end_frame"] = 294
+        data["audio_plan"]["voiceover_events"][0]["timeline_end_sec"] = round(294 / 30, 6)
         data["audio_plan"]["music_events"][0]["timeline_end_frame"] = 294
         data["audio_plan"]["music_events"][0]["timeline_end_sec"] = round(294 / 30, 6)
         manifest = TimelineManifest.model_validate(data)
@@ -1139,6 +1324,7 @@ class TestTimelineManifestSchema:
         # frame 75 at 30fps == 2.5s => integer floor is 2 ("00:02")
         data = _canonical_manifest_dict()
         data["visual_tracks"][1]["chapter_id"] = "ch_02"
+        data["visual_tracks"][2]["chapter_id"] = "ch_02"
         data["youtube_chapters"].append(
             {
                 "chapter_id": "ch_02",
@@ -1154,6 +1340,7 @@ class TestTimelineManifestSchema:
         # frame 75 at 30fps == 2.5s => ceil ("00:03") must be rejected under floor rule
         data = _canonical_manifest_dict()
         data["visual_tracks"][1]["chapter_id"] = "ch_02"
+        data["visual_tracks"][2]["chapter_id"] = "ch_02"
         data["youtube_chapters"].append(
             {
                 "chapter_id": "ch_02",
@@ -1347,3 +1534,172 @@ class TestTimelineManifestSchema:
         data["visual_tracks"][2]["transition_out"] = {"type": "cross_dissolve", "frames": 15}
         with pytest.raises(ValidationError, match="visual_tracks\\[-1\\]"):
             TimelineManifest.model_validate(data)
+
+    @pytest.mark.parametrize(
+        "next_transition_in",
+        [None, {"type": "fade_to_black", "frames": 15}, {"type": "cut", "frames": 0}],
+    )
+    def test_manifest_fade_to_black_non_overlapping_accepted(
+        self, next_transition_in: dict[str, Any] | None
+    ) -> None:
+        data = _canonical_manifest_dict()
+        # track 0 ends at 90 with fade_to_black (0 overlap) -> track 1 starts at 90
+        data["visual_tracks"][0]["transition_out"] = {"type": "fade_to_black", "frames": 15}
+        data["visual_tracks"][1]["timeline_start_frame"] = 90
+        data["visual_tracks"][1]["timeline_end_frame"] = 210
+        data["visual_tracks"][1]["duration_frames"] = 120
+        data["visual_tracks"][1]["transition_in"] = next_transition_in
+        data["visual_tracks"][2]["timeline_start_frame"] = 195
+        data["visual_tracks"][2]["timeline_end_frame"] = 399
+        data["visual_tracks"][2]["duration_frames"] = 204
+        data["total_frames"] = 399
+        data["total_duration_sec"] = round(399 / 30, 6)
+        ev = data["audio_plan"]["clip_audio_events"][0]
+        ev["timeline_start_frame"] = 195
+        ev["timeline_end_frame"] = 399
+        ev["timeline_start_sec"] = round(195 / 30, 6)
+        ev["timeline_end_sec"] = round(399 / 30, 6)
+        ev["speech_or_laughter_timeline_sec"] = [[7.2, 10.8]]
+        data["audio_plan"]["music_events"][0]["timeline_end_frame"] = 399
+        data["audio_plan"]["music_events"][0]["timeline_end_sec"] = round(399 / 30, 6)
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.visual_tracks[1].timeline_start_frame == 90
+
+    def test_manifest_fade_to_black_overlapping_frames_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        # track 0 has fade_to_black (0 overlap), so track 1 starting at 75 must be rejected
+        data["visual_tracks"][0]["transition_out"] = {"type": "fade_to_black", "frames": 15}
+        data["visual_tracks"][1]["transition_in"] = {"type": "fade_to_black", "frames": 15}
+        with pytest.raises(ValidationError, match="timeline_start_frame"):
+            TimelineManifest.model_validate(data)
+
+    def test_manifest_fade_to_black_does_not_count_toward_three_way_overlap(self) -> None:
+        data = _canonical_manifest_dict()
+        # Middle clip is 20 frames with fade_to_black(15) in + cross_dissolve(15) out
+        # 15 + 15 = 30 > 20, but fade_to_black contributes 0 overlap -> accepted
+        data["visual_tracks"][0]["transition_out"] = {"type": "fade_to_black", "frames": 15}
+        data["visual_tracks"][1]["timeline_start_frame"] = 90
+        data["visual_tracks"][1]["timeline_end_frame"] = 110
+        data["visual_tracks"][1]["duration_frames"] = 20
+        data["visual_tracks"][1]["motion_duration_frames"] = 10
+        data["visual_tracks"][1]["transition_in"] = {"type": "fade_to_black", "frames": 15}
+        data["visual_tracks"][1]["transition_out"] = {"type": "cross_dissolve", "frames": 15}
+        data["visual_tracks"][2]["timeline_start_frame"] = 95
+        data["visual_tracks"][2]["timeline_end_frame"] = 299
+        data["visual_tracks"][2]["duration_frames"] = 204
+        data["total_frames"] = 299
+        data["total_duration_sec"] = round(299 / 30, 6)
+        data["audio_plan"]["voiceover_events"][0]["timeline_end_frame"] = 299
+        data["audio_plan"]["voiceover_events"][0]["timeline_end_sec"] = round(299 / 30, 6)
+        ev = data["audio_plan"]["clip_audio_events"][0]
+        ev["timeline_start_frame"] = 95
+        ev["timeline_end_frame"] = 299
+        ev["timeline_start_sec"] = round(95 / 30, 6)
+        ev["timeline_end_sec"] = round(299 / 30, 6)
+        ev["speech_or_laughter_timeline_sec"] = [[4.0, 6.0]]
+        data["audio_plan"]["music_events"][0]["timeline_end_frame"] = 299
+        data["audio_plan"]["music_events"][0]["timeline_end_sec"] = round(299 / 30, 6)
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.visual_tracks[1].duration_frames == 20
+
+    def test_manifest_fade_to_black_ge_duration_frames_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][2]["transition_out"] = {"type": "fade_to_black", "frames": 204}
+        with pytest.raises(ValidationError, match="transition_out.frames"):
+            TimelineManifest.model_validate(data)
+
+    def test_manifest_cross_dissolve_out_with_fade_to_black_in_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["transition_in"] = {"type": "fade_to_black", "frames": 15}
+        with pytest.raises(ValidationError, match="transition_in.type"):
+            TimelineManifest.model_validate(data)
+
+    def test_manifest_video_source_span_mismatch_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        # duration_frames is 204 (6.8s); source span 19.25 - 12.4 = 6.85s == 205.5 frames (diff 1.5 > 1.0)
+        data["visual_tracks"][2]["source_out_sec"] = 19.25
+        data["audio_plan"]["clip_audio_events"][0]["source_out_sec"] = 19.25
+        with pytest.raises(ValidationError, match="source span"):
+            TimelineManifest.model_validate(data)
+
+    def test_manifest_video_source_span_within_one_frame_accepted(self) -> None:
+        data = _canonical_manifest_dict()
+        # duration_frames is 204; (19.2 - 12.4) * 30 = 204.0; shifting source_out by 1/30s -> 205.0 (diff == 1.0)
+        new_out = 12.4 + 205 / 30
+        data["visual_tracks"][2]["source_out_sec"] = new_out
+        data["audio_plan"]["clip_audio_events"][0]["source_out_sec"] = new_out
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.visual_tracks[2].duration_frames == 204
+
+    def test_youtube_chapter_mismatched_start_frame_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        # ch_02 first appears at frame 180, but marker claims start_frame 90
+        data["visual_tracks"][2]["chapter_id"] = "ch_02"
+        data["youtube_chapters"].append(
+            {
+                "chapter_id": "ch_02",
+                "title": "Second",
+                "start_frame": 90,
+                "timestamp_str": "00:03",
+            }
+        )
+        with pytest.raises(ValidationError, match="first visual track timeline_start_frame"):
+            TimelineManifest.model_validate(data)
+
+    def test_interleaved_chapters_in_visual_tracks_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        # ch_01 -> ch_02 -> ch_01 (non-contiguous)
+        data["visual_tracks"][1]["chapter_id"] = "ch_02"
+        with pytest.raises(ValidationError, match="contiguous"):
+            TimelineManifest.model_validate(data)
+
+    def test_voiceover_event_ending_past_total_frames_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        vo = data["audio_plan"]["voiceover_events"][0]
+        vo["timeline_end_frame"] = 385
+        vo["timeline_end_sec"] = round(385 / 30, 6)
+        with pytest.raises(ValidationError, match="<= total_frames"):
+            TimelineManifest.model_validate(data)
+
+    def test_music_event_ending_past_total_frames_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        music = data["audio_plan"]["music_events"][0]
+        music["timeline_end_frame"] = 385
+        music["timeline_end_sec"] = round(385 / 30, 6)
+        with pytest.raises(ValidationError, match="<= total_frames"):
+            TimelineManifest.model_validate(data)
+
+    def test_clip_audio_event_ending_past_total_frames_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        ev = data["audio_plan"]["clip_audio_events"][0]
+        ev["timeline_end_frame"] = 385
+        ev["timeline_end_sec"] = round(385 / 30, 6)
+        with pytest.raises(ValidationError, match="<= total_frames"):
+            TimelineManifest.model_validate(data)
+
+    @pytest.mark.parametrize("bad_float", [float("nan"), float("inf"), float("-inf")])
+    def test_manifest_nan_and_inf_floats_rejected(self, bad_float: float) -> None:
+        data = _canonical_manifest_dict()
+        data["total_duration_sec"] = bad_float
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data)
+
+        data2 = _canonical_manifest_dict()
+        data2["audio_plan"]["clip_audio_events"][0]["speech_or_laughter_timeline_sec"] = [
+            [7.2, bad_float]
+        ]
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data2)
+
+    @pytest.mark.parametrize("bad_bool", ["no", 1])
+    def test_manifest_strict_bool_rejects_non_bools(self, bad_bool: Any) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][2]["muted_in_remotion"] = bad_bool
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data)
+
+        data2 = _canonical_manifest_dict()
+        data2["audio_plan"]["clip_audio_events"][0]["isolate_vocals_demucs"] = bad_bool
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data2)
+

@@ -272,15 +272,15 @@ Local FastAPI backend + React/Vite frontend at `http://localhost:8080`:
 ~~~
 
 **Mandatory Pydantic Invariants (`src/schemas.py`):**
-1. `cuts` must be non-empty, contain only `"local_master"` and/or `"youtube_safe"`, and have no duplicates.
-2. If `cloud_blocked == True` and `safety_override_by_human == False`, `export_scope` **must** equal `"local_only"`.
+1. `cuts` must be non-empty, contain only `"local_master"` and/or `"youtube_safe"`, and have no duplicates. `status` must be one of `StoryboardStatus` (`"draft"`, `"pending_review"`, `"approved"`, `"locked"`).
+2. `cloud_blocked == True` with `safety_override_by_human == True` is contradictory and **must** be rejected (human approval clears `cloud_blocked` to `False`). If `cloud_blocked == True`, `export_scope` **must** equal `"local_only"`.
 3. If `youtube_review == True` and `youtube_approved == False`, `export_scope` **must** equal `"local_only"`.
-4. If `export_scope == "local_only"` and `"youtube_safe"` is in `cuts`, `youtube_safe_substitute` **must** be non-null, have `cloud_blocked == False`, have `export_scope == "both"`, and satisfy (`youtube_review == False` or `youtube_approved == True`).
+4. If `export_scope == "local_only"` and `"youtube_safe"` is in `cuts`, `youtube_safe_substitute` **must** be non-null; whenever `youtube_safe_substitute` is present, its `asset_id` must differ from the primary clip's `asset_id`, it must have `cloud_blocked == False`, `export_scope == "both"`, and satisfy (`youtube_review == False` or `youtube_approved == True`). Across all primary clips, substitutes, and alternates in the storyboard, every occurrence of the same `asset_id` must agree on `(cloud_blocked, safety_override_by_human, youtube_review, youtube_approved)`.
 5. For any clip, alternate, or substitute with `media_type == "video"`, `treatment` must be `"trim"`, `start_sec` and `end_sec` must be non-null with `0.0 <= start_sec < end_sec`, and `abs((end_sec - start_sec) - duration_sec) <= 0.05`.
 6. For `media_type == "photo"`, `treatment` must be `"ken_burns"`; for `media_type == "motion_photo"`, `treatment` must be `"native_motion"` or `"ken_burns"`.
 7. Every `ducking_intervals_sec` pair `[s, e]` must satisfy `0.0 <= s < e <= duration_sec`.
-8. Every `slot_id` and `chapter_id` must be unique across the storyboard; every `voiceovers[].anchor_slot_id` must exist in its chapter's `clips`; every `soundtrack[].chapter_ids` entry must exist in `chapters`.
-9. Every `transition_out.duration_sec` must be strictly less than `duration_sec` (and if present on the next clip, `transition_out.duration_sec` must be strictly less than the adjacent clip's duration).
+8. Every `slot_id`, `chapter_id`, `vo_id`, and `track_id` must be unique across the storyboard; every `voiceovers[].anchor_slot_id` must exist in its chapter's `clips`; every `soundtrack[].chapter_ids` entry must exist in `chapters`.
+9. `transition_out.type` must be one of `TransitionType` (`"cross_dissolve"`, `"fade_to_black"`, `"cut"`): `"cross_dissolve"` and `"fade_to_black"` require `duration_sec > 0.0` and strictly less than the clip's `duration_sec` (and its `youtube_safe_substitute.duration_sec` if present), while `"cut"` requires `duration_sec == 0.0`. Only `"cross_dissolve"` overlaps adjacent items (`overlap = duration_sec`; `"fade_to_black"` and `"cut"` have `overlap = 0.0` and do not count toward 3-way clip overlap). For `"cross_dissolve"`, `duration_sec` must also be strictly less than the adjacent clip's (or next chapter's title card's) duration, incoming + outgoing cross-dissolve overlaps on any clip (or substitute) must not exceed its `duration_sec`, and the final clip of the final chapter cannot have `transition_out.type == "cross_dissolve"`.
 
 ### Schema 2: `timeline_manifest.{cut_name}.json` (Compiled Frame-Accurate Truth)
 
@@ -375,9 +375,9 @@ Local FastAPI backend + React/Vite frontend at `http://localhost:8080`:
         "audio_path": "context/2016_ch01_memo.m4a",
         "pre_norm_lufs": -16.0,
         "timeline_start_frame": 90,
-        "timeline_end_frame": 516,
+        "timeline_end_frame": 360,
         "timeline_start_sec": 3.0,
-        "timeline_end_sec": 17.2
+        "timeline_end_sec": 12.0
       }
     ],
     "clip_audio_events": [
@@ -415,10 +415,10 @@ Local FastAPI backend + React/Vite frontend at `http://localhost:8080`:
 ~~~
 
 **Mandatory Manifest & Compiler Invariants (`src/schemas.py` & `src/timeline_compiler.py`):**
-1. For every `visual_tracks` item, `duration_frames == timeline_end_frame - timeline_start_frame` and `duration_frames > 0`.
-2. For every adjacent pair `(prev, curr)` in `visual_tracks`, `overlap = prev.transition_out.frames if prev.transition_out else 0`; `curr.timeline_start_frame == prev.timeline_end_frame - overlap`, and if `overlap > 0`, `curr.transition_in.frames == overlap`.
-3. `visual_tracks[0].timeline_start_frame == 0`, `total_frames == visual_tracks[-1].timeline_end_frame`, and `abs(total_duration_sec - (total_frames / fps)) <= 0.001`.
-4. Every `clip_audio_events`, `voiceover_events`, and `music_events` entry has `abs(timeline_start_sec - (timeline_start_frame / fps)) <= 0.001` and `abs(timeline_end_sec - (timeline_end_frame / fps)) <= 0.001`, and each `clip_audio_events` entry matches its `visual_tracks` item's `timeline_start_frame` and `timeline_end_frame` exactly.
+1. For every `visual_tracks` item, `duration_frames == timeline_end_frame - timeline_start_frame` and `duration_frames > 0`. For `media_type == "video"` items, `abs((source_out_sec - source_in_sec) * fps - duration_frames) <= 1.0`.
+2. Transitions use `TransitionType` (`"cross_dissolve"`, `"fade_to_black"`, `"cut"`): `"cross_dissolve"` and `"fade_to_black"` require `frames > 0` and strictly less than the item's `duration_frames`, while `"cut"` requires `frames == 0`. Only `"cross_dissolve"` overlaps adjacent tracks (`overlap = prev.transition_out.frames`); `"fade_to_black"` and `"cut"` have `overlap = 0` (`curr.timeline_start_frame == prev.timeline_end_frame`) and do not count toward 3-way clip overlap. For every adjacent pair `(prev, curr)` in `visual_tracks`, `curr.timeline_start_frame == prev.timeline_end_frame - overlap`; if `overlap > 0`, `curr.transition_in` must be a matching `"cross_dissolve"` with `curr.transition_in.frames == overlap`; if `overlap == 0`, `curr.transition_in` cannot be `"cross_dissolve"`. Incoming + outgoing `"cross_dissolve"` overlap frames on any track item must not exceed `duration_frames`. Neither `visual_tracks[0].transition_in` nor `visual_tracks[-1].transition_out` may be `"cross_dissolve"`.
+3. `visual_tracks[0].timeline_start_frame == 0`, `total_frames == visual_tracks[-1].timeline_end_frame`, and `abs(total_duration_sec - (total_frames / fps)) <= 0.001`. Chapters in `visual_tracks` must be contiguous (no interleaved `chapter_id`s); every `youtube_chapters` marker must reference an existing `chapter_id`, match that chapter's first `timeline_start_frame` exactly, start at frame `0` (`"00:00"`) for the first marker, have strictly ascending `start_frame < total_frames`, and format `timestamp_str` (`MM:SS` or `HH:MM:SS`) using the exact integer floor `start_frame // fps`.
+4. Every `clip_audio_events`, `voiceover_events`, and `music_events` entry must satisfy `timeline_end_frame <= total_frames`, `abs(timeline_start_sec - (timeline_start_frame / fps)) <= 0.001`, and `abs(timeline_end_sec - (timeline_end_frame / fps)) <= 0.001`, and each `clip_audio_events` entry must match its `visual_tracks` item's `timeline_start_frame` and `timeline_end_frame` exactly.
 5. Every `kind == "clip"` item in `visual_tracks` has `muted_in_remotion == True` and `layout in ("fullscreen", "vertical_ambient_blur")`.
 6. When `treatment == "native_motion"`, `motion_clip_path` is non-null and `0 < motion_duration_frames <= duration_frames`.
 7. `cut_name == "youtube_safe"` contains zero assets that are `cloud_blocked == 1`, `pending`, missing, or (`youtube_review == 1` and `youtube_approved == 0`) in `archive.db`.
@@ -430,7 +430,7 @@ Every milestone must pass **all** tests below before moving to the next weekend.
 ### Weekend 1 — Vertical Slice (1 Month -> 60s Video, Zero Cloud Calls)
 *Branches (in order): `feat/schemas` -> `feat/db-ingest` -> `feat/timeline-compiler` -> `feat/media-audio` -> `feat/remotion-v1`. Uses a hand-edited 15-clip `storyboard.json` with `cuts: ["local_master"]` (plus dual-cut unit tests against mocked `archive.db`).*
 
-- **W1-T1 — Schema & Privacy Invariants (`pytest`):** Validating a storyboard where `cloud_blocked=True` (without override) and `export_scope="both"`, or `youtube_review=True` + `youtube_approved=False` and `export_scope="both"`, or `export_scope="local_only"` without a clean `youtube_safe_substitute` when `"youtube_safe"` is in `cuts`, or video duration mismatch, or invalid `ducking_intervals_sec`, or unmuted manifest clip raises `ValidationError`.
+- **W1-T1 — Schema & Privacy Invariants (`pytest`):** Validating a storyboard where `cloud_blocked=True` with `safety_override_by_human=True` or `export_scope="both"`, or `youtube_review=True` + `youtube_approved=False` and `export_scope="both"`, or `export_scope="local_only"` without a clean `youtube_safe_substitute` when `"youtube_safe"` is in `cuts`, or video duration mismatch, or invalid `ducking_intervals_sec`, or unmuted manifest clip raises `ValidationError`.
 - **W1-T2 — Dual-Cut Frame Math & DB Source-of-Truth (`pytest`):** Compiling a 15-clip storyboard containing 1 `local_only` slot (4.0s) with a `youtube_safe_substitute` (6.5s) and 0.5s cross-dissolves emits two manifests whose `total_frames` differ by exactly `75` frames, whose downstream `youtube_chapters` shift by exactly `2.5s`, and where every `clip_audio_events` frame/second matches `visual_tracks` within 1 ms. Mutating `archive.db` to set `cloud_blocked=1` or `youtube_review=1, youtube_approved=0` on a slot marked clean in `storyboard.json` causes `youtube_safe` compile to abort with an error while `local_master` still compiles cleanly.
 - **W1-T3 — Media Prep (`ffprobe` + `pytest`):** Running `media_prep.py` on: (a) a VFR 10-bit HDR clip outputs `avg_frame_rate == r_frame_rate == 30/1`, `pix_fmt == yuv420p`, `color_primaries == bt709`; (b) an SDR clip does NOT apply the HDR tonemap filter; (c) an HEIC photo outputs an oriented full-res JPEG; (d) a Motion Photo produces both a 30 fps CFR motion clip and full-res hold JPEG.
 - **W1-T4 — 3-Tier Audio Ducking & Static Linear Mastering (`pytest` + `ffprobe`):** Mixing a synthetic test timeline (constant-tone music + loud wind clip with no VAD + quiet speech clip with VAD + voiceover) yields: (a) integrated loudness `-14.0 ± 0.5 LUFS` and true peak <= `-1.0 dBTP` via `static_gain_limiter`; (b) music RMS drops >= 12 dB during speech and voiceover, and changes < 1.5 dB during wind-only segments; (c) clip audio RMS drops >= 12 dB during voiceover.
