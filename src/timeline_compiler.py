@@ -142,7 +142,11 @@ def write_youtube_chapters_txt(
         target = target / chapters_txt_filename(validated)
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(format_youtube_chapters_txt(validated), encoding="utf-8")
+    target.write_text(
+        format_youtube_chapters_txt(validated),
+        encoding="utf-8",
+        newline="\n",
+    )
     return target
 
 
@@ -254,7 +258,7 @@ def _describe_db_safety_block(conn: sqlite3.Connection, asset_id: str) -> str:
 
 
 def _lookup_db_duration_sec(conn: sqlite3.Connection | None, asset_id: str) -> float | None:
-    """Best-effort lookup of `assets.duration_sec` when using the default media resolver."""
+    """Best-effort lookup of `assets.duration_sec` from `archive.db`."""
     if conn is None:
         return None
     try:
@@ -359,12 +363,8 @@ def _overlap_frames(transition: ManifestTransition | None) -> int:
 
 
 def _resolve_video_duration_frames(active: ClipCandidate, fps: int) -> int:
-    """Compute video `duration_frames` ensuring <= 1.0 frame error against source trim span."""
+    """Compute video `duration_frames` directly from `end_sec - start_sec` at `fps`."""
     assert active.start_sec is not None and active.end_sec is not None
-    source_span_frames = (active.end_sec - active.start_sec) * fps
-    from_duration = _sec_to_frames(active.duration_sec, fps)
-    if from_duration > 0 and abs(source_span_frames - from_duration) <= 1.0 + 1e-9:
-        return from_duration
     from_source = _sec_to_frames(active.end_sec - active.start_sec, fps)
     if from_source <= 0:
         raise ValueError(
@@ -455,6 +455,14 @@ def compile_cut(
     # Phase 1: Resolve active candidates for every slot and run authoritative safety gate.
     resolved_slots: dict[str, ClipCandidate] = {}
     violations: list[SafetyViolation] = []
+    if cut_name == "youtube_safe" and "youtube_safe" not in sb.cuts:
+        violations.append(
+            SafetyViolation(
+                slot_id="<storyboard>",
+                asset_id=None,
+                reason="'youtube_safe' is not enabled in storyboard.cuts",
+            )
+        )
     for chapter in sb.chapters:
         for clip in chapter.clips:
             active, violation = _resolve_slot_candidate(
@@ -480,7 +488,6 @@ def compile_cut(
 
     # Phase 2: Compile visual_tracks and clip_audio_events at exact 30 fps integer frames.
     resolver = asset_media_resolver or default_asset_media_resolver
-    using_default_resolver = asset_media_resolver is None
 
     visual_tracks: list[VisualTrackItem] = []
     clip_audio_events: list[ClipAudioEvent] = []
@@ -572,11 +579,7 @@ def compile_cut(
                     raise ValueError(
                         f"native_motion slot '{clip.slot_id}' requires non-null motion_clip_path"
                     )
-                db_dur = (
-                    _lookup_db_duration_sec(conn, active.asset_id)
-                    if using_default_resolver
-                    else None
-                )
+                db_dur = _lookup_db_duration_sec(conn, active.asset_id)
                 motion_duration_frames = _resolve_motion_duration_frames(
                     resolved=resolved,
                     slot_id=clip.slot_id,
@@ -643,13 +646,20 @@ def compile_cut(
                 assert audio_source_out is not None
                 tl_start_sec = _frames_to_sec(start_frame, fps)
                 tl_end_sec = _frames_to_sec(end_frame, fps)
-                span_sec = tl_end_sec - tl_start_sec
-                fade_sec = min(DEFAULT_CLIP_AUDIO_FADE_SEC, round(span_sec / 2.0, 6))
+                active_audio_end_sec = min(
+                    tl_end_sec,
+                    round(tl_start_sec + (audio_source_out - audio_source_in), 6),
+                )
+                active_span_sec = max(0.0, round(active_audio_end_sec - tl_start_sec, 6))
+                fade_sec = min(
+                    DEFAULT_CLIP_AUDIO_FADE_SEC,
+                    round(active_span_sec / 2.0, 6),
+                )
 
                 shifted_ducking: list[tuple[float, float]] = []
                 for rel_start, rel_end in active.ducking_intervals_sec:
                     abs_start = max(tl_start_sec, round(tl_start_sec + rel_start, 6))
-                    abs_end = min(tl_end_sec, round(tl_start_sec + rel_end, 6))
+                    abs_end = min(active_audio_end_sec, round(tl_start_sec + rel_end, 6))
                     if abs_start < abs_end:
                         shifted_ducking.append((abs_start, abs_end))
 
@@ -701,7 +711,16 @@ def compile_cut(
                     f"which is >= total_frames ({total_frames})"
                 )
             vo_dur_frames = max(1, _sec_to_frames(vo.duration_sec, fps))
-            vo_end_frame = min(vo_start_frame + vo_dur_frames, total_frames)
+            raw_vo_end_frame = vo_start_frame + vo_dur_frames
+            if raw_vo_end_frame == total_frames + 1:
+                vo_end_frame = total_frames
+            elif raw_vo_end_frame > total_frames + 1:
+                raise ValueError(
+                    f"voiceover '{vo.vo_id}' ends at frame {raw_vo_end_frame}, "
+                    f"exceeding total_frames ({total_frames})"
+                )
+            else:
+                vo_end_frame = raw_vo_end_frame
             voiceover_events.append(
                 VoiceoverEvent(
                     vo_id=vo.vo_id,
@@ -714,54 +733,70 @@ def compile_cut(
                 )
             )
 
-    # Phase 4: Compile Tier 3 music_events spanning each soundtrack track's chapters.
+    # Phase 4: Compile Tier 3 music_events spanning contiguous runs of each track's chapters.
+    chapter_order = {ch.chapter_id: idx for idx, ch in enumerate(sb.chapters)}
+    index_to_chapter_id = [ch.chapter_id for ch in sb.chapters]
     music_events: list[MusicEvent] = []
     for track in sb.soundtrack:
-        music_start_frame = min(chapter_start_frames[cid] for cid in track.chapter_ids)
-        music_end_frame = min(
-            max(chapter_end_frames[cid] for cid in track.chapter_ids),
-            total_frames,
-        )
-        music_start_sec = _frames_to_sec(music_start_frame, fps)
-        music_end_sec = _frames_to_sec(music_end_frame, fps)
-        music_span_sec = music_end_sec - music_start_sec
-
-        if track.crossfade_sec == 0.0:
-            fade_in_sec = 0.0
-            fade_out_sec = 0.0
-        else:
-            half_span = round(music_span_sec / 2.0, 6)
-            raw_in = (
-                min(DEFAULT_MUSIC_FADE_IN_SEC, track.crossfade_sec)
-                if music_start_frame == 0
-                else track.crossfade_sec
-            )
-            raw_out = (
-                min(DEFAULT_MUSIC_FADE_OUT_SEC, track.crossfade_sec)
-                if music_end_frame == total_frames
-                else track.crossfade_sec
-            )
-            fade_in_sec = min(raw_in, half_span)
-            fade_out_sec = min(raw_out, half_span)
+        ordered_indices = sorted({chapter_order[cid] for cid in track.chapter_ids})
+        contiguous_runs: list[list[str]] = []
+        current_run_indices: list[int] = [ordered_indices[0]]
+        for idx in ordered_indices[1:]:
+            if idx == current_run_indices[-1] + 1:
+                current_run_indices.append(idx)
+            else:
+                contiguous_runs.append(
+                    [index_to_chapter_id[i] for i in current_run_indices]
+                )
+                current_run_indices = [idx]
+        contiguous_runs.append([index_to_chapter_id[i] for i in current_run_indices])
 
         music_audio_path = (
             track.audio_path
             if track.audio_path is not None
             else f"generated/{sb.year}/music/{track.track_id}.wav"
         )
-        music_events.append(
-            MusicEvent(
-                track_id=track.track_id,
-                audio_path=music_audio_path,
-                timeline_start_frame=music_start_frame,
-                timeline_end_frame=music_end_frame,
-                timeline_start_sec=music_start_sec,
-                timeline_end_sec=music_end_sec,
-                base_gain_db=track.base_gain_db,
-                fade_in_sec=fade_in_sec,
-                fade_out_sec=fade_out_sec,
+        for run_cids in contiguous_runs:
+            music_start_frame = min(chapter_start_frames[cid] for cid in run_cids)
+            music_end_frame = min(
+                max(chapter_end_frames[cid] for cid in run_cids),
+                total_frames,
             )
-        )
+            music_start_sec = _frames_to_sec(music_start_frame, fps)
+            music_end_sec = _frames_to_sec(music_end_frame, fps)
+            music_span_sec = music_end_sec - music_start_sec
+
+            if track.crossfade_sec == 0.0:
+                fade_in_sec = 0.0
+                fade_out_sec = 0.0
+            else:
+                half_span = round(music_span_sec / 2.0, 6)
+                raw_in = (
+                    min(DEFAULT_MUSIC_FADE_IN_SEC, track.crossfade_sec)
+                    if music_start_frame == 0
+                    else track.crossfade_sec
+                )
+                raw_out = (
+                    min(DEFAULT_MUSIC_FADE_OUT_SEC, track.crossfade_sec)
+                    if music_end_frame == total_frames
+                    else track.crossfade_sec
+                )
+                fade_in_sec = min(raw_in, half_span)
+                fade_out_sec = min(raw_out, half_span)
+
+            music_events.append(
+                MusicEvent(
+                    track_id=track.track_id,
+                    audio_path=music_audio_path,
+                    timeline_start_frame=music_start_frame,
+                    timeline_end_frame=music_end_frame,
+                    timeline_start_sec=music_start_sec,
+                    timeline_end_sec=music_end_sec,
+                    base_gain_db=track.base_gain_db,
+                    fade_in_sec=fade_in_sec,
+                    fade_out_sec=fade_out_sec,
+                )
+            )
 
     resolved_master_audio = (
         master_audio_path
