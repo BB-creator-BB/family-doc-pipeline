@@ -1,0 +1,60 @@
+# Example family profile template.
+# Copy this file to config/profile.yaml (git-ignored) and fill in real values.
+# NEVER commit config/profile.yaml, API keys, media files, or archive.db.
+
+family_name: "Example Family"
+
+family_roster:
+  - name: "Alex"
+    role: "parent"
+    birth_year: 1985
+    aliases:
+      - "Alex"
+      - "Alex M."
+  - name: "Sam"
+    role: "parent"
+    birth_year: 1987
+    aliases:
+      - "Sam"
+      - "Sam M."
+  - name: "Riley"
+    role: "child"
+    birth_year: 2015
+    aliases:
+      - "Riley"
+
+# Dated home locations drive deterministic Trip (> trip_radius_km for >= 1 night)
+# vs. at-home Calendar Month chaptering and UTC-to-local timezone fallback.
+# Use null for end_date on the current/ongoing home location.
+trip_radius_km: 50
+home_locations:
+  - label: "Home City A"
+    start_date: "2014-01-01"
+    end_date: "2018-06-30"
+    lat: 10.7769
+    lon: 106.7009
+    timezone: "Asia/Ho_Chi_Minh"
+  - label: "Home City B"
+    start_date: "2018-07-01"
+    end_date: null
+    lat: 49.2827
+    lon: -123.1207
+    timezone: "America/Vancouver"
+
+# Billing & safety spend caps (AI Studio Prepay account with Auto-Reload OFF).
+spend_caps:
+  max_usd_per_run: 2.50
+  max_usd_per_year: 2.50
+  require_preflight_confirmation: true
+  prepay_auto_reload_off: true
+
+# External archive paths (kept outside Git and protected by 3-2-1 backup).
+# raw_takeout_dir is strictly READ-ONLY.
+archive_paths:
+  root_dir: "D:/FamilyArchive"
+  archive_db: "D:/FamilyArchive/archive.db"
+  raw_takeout_dir: "D:/FamilyArchive/raw_takeout"
+  context_dir: "D:/FamilyArchive/context"
+  cache_proxies_dir: "D:/FamilyArchive/cache_proxies"
+  generated_dir: "D:/FamilyArchive/generated"
+  exports_dir: "D:/FamilyArchive/exports"
