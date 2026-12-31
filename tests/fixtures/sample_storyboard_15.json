@@ -1,0 +1,496 @@
+{
+  "schema_version": "2.3",
+  "year": 2016,
+  "status": "locked",
+  "cuts": ["local_master", "youtube_safe"],
+  "fps": 30,
+  "target_duration_sec": 70.0,
+  "year_context_file": "context/2016_facts.yaml",
+  "soundtrack": [
+    {
+      "track_id": "score_01",
+      "mood_prompt": "Warm nostalgic acoustic guitar and soft cello, 92 BPM, instrumental only",
+      "chapter_ids": ["ch_01"],
+      "audio_path": "generated/2016/music/score_01.wav",
+      "base_gain_db": -8.0,
+      "crossfade_sec": 2.0
+    },
+    {
+      "track_id": "score_02",
+      "mood_prompt": "Bright coastal piano and gentle strings building to a warm reflective close, 100 BPM, instrumental only",
+      "chapter_ids": ["ch_02", "ch_03"],
+      "audio_path": "generated/2016/music/score_02.wav",
+      "base_gain_db": -9.0,
+      "crossfade_sec": 2.0
+    }
+  ],
+  "chapters": [
+    {
+      "chapter_id": "ch_01",
+      "title": "Spring in Saigon",
+      "date_label": "March – May 2016",
+      "location_label": "Ho Chi Minh City, Vietnam",
+      "source_cluster_ids": ["month_2016_03", "month_2016_04", "month_2016_05"],
+      "title_card_sec": 3.0,
+      "approved": true,
+      "voiceovers": [
+        {
+          "vo_id": "vo_ch01_01",
+          "audio_path": "context/2016_ch01_memo.m4a",
+          "anchor_slot_id": "ch01_001",
+          "offset_sec": 0.5,
+          "duration_sec": 8.0,
+          "transcript": "That spring in Saigon was our last stretch before the big move."
+        }
+      ],
+      "clips": [
+        {
+          "slot_id": "ch01_001",
+          "asset_id": "sha256_ch01_001_photo",
+          "media_type": "photo",
+          "treatment": "ken_burns",
+          "people": ["Alex", "Sam"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 4.0,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": "Ho Chi Minh City • March 2016",
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch01_002",
+          "asset_id": "sha256_ch01_002_motion",
+          "media_type": "motion_photo",
+          "treatment": "native_motion",
+          "people": ["Alex", "Sam"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 4.0,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": "Morning Coffee on the Balcony",
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch01_003",
+          "asset_id": "sha256_ch01_003_video",
+          "media_type": "video",
+          "treatment": "trim",
+          "people": ["Alex", "Sam", "Milo"],
+          "start_sec": 2.0,
+          "end_sec": 7.0,
+          "duration_sec": 5.0,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": null,
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [[0.8, 3.4]],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch01_004",
+          "asset_id": "sha256_ch01_004_local_only_photo",
+          "media_type": "photo",
+          "treatment": "ken_burns",
+          "people": ["Milo"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 4.0,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": "April Afternoon at Home",
+          "cloud_blocked": true,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "local_only",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": {
+            "asset_id": "sha256_ch01_004_yt_sub_video",
+            "media_type": "video",
+            "treatment": "trim",
+            "people": ["Alex", "Sam", "Milo"],
+            "start_sec": 1.5,
+            "end_sec": 8.0,
+            "duration_sec": 6.5,
+            "cloud_blocked": false,
+            "safety_override_by_human": false,
+            "youtube_review": false,
+            "youtube_approved": true,
+            "export_scope": "both",
+            "ducking_intervals_sec": [[1.0, 4.2]],
+            "isolate_vocals_demucs": false
+          },
+          "alternates": [
+            {
+              "asset_id": "sha256_ch01_004_alt_photo",
+              "media_type": "photo",
+              "treatment": "ken_burns",
+              "people": ["Sam"],
+              "start_sec": null,
+              "end_sec": null,
+              "duration_sec": 4.0,
+              "cloud_blocked": false,
+              "safety_override_by_human": false,
+              "youtube_review": false,
+              "youtube_approved": true,
+              "export_scope": "both",
+              "ducking_intervals_sec": [],
+              "isolate_vocals_demucs": false
+            }
+          ]
+        },
+        {
+          "slot_id": "ch01_005",
+          "asset_id": "sha256_ch01_005_video",
+          "media_type": "video",
+          "treatment": "trim",
+          "people": ["Alex", "Milo"],
+          "start_sec": 5.0,
+          "end_sec": 10.0,
+          "duration_sec": 5.0,
+          "transition_out": {
+            "type": "fade_to_black",
+            "duration_sec": 0.5
+          },
+          "lower_third": null,
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [[1.0, 3.5]],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        }
+      ]
+    },
+    {
+      "chapter_id": "ch_02",
+      "title": "Summer by the Coast",
+      "date_label": "July 2016",
+      "location_label": "Nha Trang, Vietnam",
+      "source_cluster_ids": ["trip_2016_07_nha_trang"],
+      "title_card_sec": 3.0,
+      "approved": true,
+      "voiceovers": [
+        {
+          "vo_id": "vo_ch02_01",
+          "audio_path": "context/2016_ch02_memo.m4a",
+          "anchor_slot_id": "ch02_001",
+          "offset_sec": 1.0,
+          "duration_sec": 7.5,
+          "transcript": "We escaped the heat for a week along the Nha Trang shore."
+        }
+      ],
+      "clips": [
+        {
+          "slot_id": "ch02_001",
+          "asset_id": "sha256_ch02_001_beach_photo",
+          "media_type": "photo",
+          "treatment": "ken_burns",
+          "people": ["Alex", "Sam", "Milo"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 3.5,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": "Nha Trang Bay • July 2016",
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": true,
+          "youtube_approved": true,
+          "export_scope": "both",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch02_002",
+          "asset_id": "sha256_ch02_002_video",
+          "media_type": "video",
+          "treatment": "trim",
+          "people": ["Milo"],
+          "start_sec": 0.0,
+          "end_sec": 5.5,
+          "duration_sec": 5.5,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": null,
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [[0.5, 2.5], [3.2, 4.8]],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch02_003",
+          "asset_id": "sha256_ch02_003_motion_still",
+          "media_type": "motion_photo",
+          "treatment": "ken_burns",
+          "people": ["Sam"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 3.5,
+          "transition_out": {
+            "type": "cut",
+            "duration_sec": 0.0
+          },
+          "lower_third": null,
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch02_004",
+          "asset_id": "sha256_ch02_004_video",
+          "media_type": "video",
+          "treatment": "trim",
+          "people": ["Alex", "Sam"],
+          "start_sec": 10.2,
+          "end_sec": 15.2,
+          "duration_sec": 5.0,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": "Sunset Dinner by the Pier",
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [[1.2, 4.0]],
+          "isolate_vocals_demucs": true,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch02_005",
+          "asset_id": "sha256_ch02_005_photo",
+          "media_type": "photo",
+          "treatment": "ken_burns",
+          "people": ["Alex", "Sam", "Milo"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 4.0,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": null,
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        }
+      ]
+    },
+    {
+      "chapter_id": "ch_03",
+      "title": "Autumn in Vancouver",
+      "date_label": "October – November 2016",
+      "location_label": "Vancouver, Canada",
+      "source_cluster_ids": ["month_2016_10", "month_2016_11"],
+      "title_card_sec": 3.0,
+      "approved": true,
+      "voiceovers": [
+        {
+          "vo_id": "vo_ch03_01",
+          "audio_path": "context/2016_ch03_memo.m4a",
+          "anchor_slot_id": "ch03_002",
+          "offset_sec": 0.5,
+          "duration_sec": 6.0,
+          "transcript": "By October the maple leaves turned gold across Stanley Park."
+        }
+      ],
+      "clips": [
+        {
+          "slot_id": "ch03_001",
+          "asset_id": "sha256_ch03_001_photo",
+          "media_type": "photo",
+          "treatment": "ken_burns",
+          "people": ["Alex", "Sam"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 3.5,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": "Stanley Park • October 2016",
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch03_002",
+          "asset_id": "sha256_ch03_002_video",
+          "media_type": "video",
+          "treatment": "trim",
+          "people": ["Milo"],
+          "start_sec": 3.0,
+          "end_sec": 8.0,
+          "duration_sec": 5.0,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": null,
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [[0.5, 3.0]],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch03_003",
+          "asset_id": "sha256_ch03_003_photo",
+          "media_type": "photo",
+          "treatment": "ken_burns",
+          "people": ["Alex", "Milo"],
+          "start_sec": null,
+          "end_sec": null,
+          "duration_sec": 3.5,
+          "transition_out": {
+            "type": "fade_to_black",
+            "duration_sec": 0.5
+          },
+          "lower_third": null,
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch03_004",
+          "asset_id": "sha256_ch03_004_video",
+          "media_type": "video",
+          "treatment": "trim",
+          "people": ["Sam", "Milo"],
+          "start_sec": 1.0,
+          "end_sec": 5.5,
+          "duration_sec": 4.5,
+          "transition_out": {
+            "type": "cross_dissolve",
+            "duration_sec": 0.5
+          },
+          "lower_third": "First Rainy November Walk",
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [[0.4, 2.8]],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        },
+        {
+          "slot_id": "ch03_005",
+          "asset_id": "sha256_ch03_005_video",
+          "media_type": "video",
+          "treatment": "trim",
+          "people": ["Alex", "Sam", "Milo"],
+          "start_sec": 12.4,
+          "end_sec": 18.4,
+          "duration_sec": 6.0,
+          "transition_out": null,
+          "lower_third": "Home in Vancouver • November 2016",
+          "cloud_blocked": false,
+          "safety_override_by_human": false,
+          "youtube_review": false,
+          "youtube_approved": false,
+          "export_scope": "both",
+          "ducking_intervals_sec": [[1.0, 4.5]],
+          "isolate_vocals_demucs": false,
+          "approved": true,
+          "youtube_safe_substitute": null,
+          "alternates": []
+        }
+      ]
+    }
+  ]
+}
