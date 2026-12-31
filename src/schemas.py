@@ -26,12 +26,12 @@ LayoutType = Literal["fullscreen", "vertical_ambient_blur"]
 TransitionType = Literal["cross_dissolve", "cut", "fade_to_black"]
 StoryboardStatus = Literal["draft", "pending_review", "approved", "locked"]
 
-_TIMESTAMP_RE = re.compile(r"^\d{2,}:\d{2}(?::\d{2})?$")
+_TIMESTAMP_RE = re.compile(r"[0-9]{2,}:[0-9]{2}(?::[0-9]{2})?")
 
 
 def _parse_timestamp_sec(value: str) -> int:
     """Parse MM:SS or HH:MM:SS timestamp into total seconds with strict range checks."""
-    if not _TIMESTAMP_RE.match(value):
+    if not _TIMESTAMP_RE.fullmatch(value):
         raise ValueError(f"timestamp_str '{value}' must match MM:SS or HH:MM:SS format")
     parts = [int(p) for p in value.split(":")]
     if len(parts) == 2:
@@ -188,6 +188,15 @@ class StoryboardClip(ClipCandidate):
                     f"slot '{self.slot_id}' youtube_safe_substitute must satisfy "
                     "youtube_review=False or youtube_approved=True"
                 )
+            if (
+                self.transition_out is not None
+                and self.transition_out.duration_sec >= sub.duration_sec
+            ):
+                raise ValueError(
+                    f"slot '{self.slot_id}' transition_out.duration_sec "
+                    f"({self.transition_out.duration_sec}) must be strictly less than "
+                    f"youtube_safe_substitute duration_sec ({sub.duration_sec})"
+                )
 
         return self
 
@@ -251,14 +260,31 @@ class Chapter(StrictModel):
                     f"slot '{curr.slot_id}' incoming + outgoing transitions "
                     f"({prev_out + curr_out}) exceed duration_sec ({curr.duration_sec})"
                 )
+            if curr.youtube_safe_substitute is not None:
+                sub_dur = curr.youtube_safe_substitute.duration_sec
+                if prev_out + curr_out > sub_dur + FLOAT_EPSILON:
+                    raise ValueError(
+                        f"slot '{curr.slot_id}' incoming + outgoing transitions "
+                        f"({prev_out + curr_out}) exceed youtube_safe_substitute "
+                        f"duration_sec ({sub_dur})"
+                    )
             if idx + 1 < len(self.clips) and curr.transition_out is not None:
                 nxt = self.clips[idx + 1]
-                if curr.transition_out.duration_sec >= nxt.duration_sec:
+                t_dur = curr.transition_out.duration_sec
+                if t_dur >= nxt.duration_sec:
                     raise ValueError(
                         f"slot '{curr.slot_id}' transition_out.duration_sec "
-                        f"({curr.transition_out.duration_sec}) must be strictly less than "
+                        f"({t_dur}) must be strictly less than "
                         f"next slot '{nxt.slot_id}' duration_sec ({nxt.duration_sec})"
                     )
+                if nxt.youtube_safe_substitute is not None:
+                    nxt_sub_dur = nxt.youtube_safe_substitute.duration_sec
+                    if t_dur >= nxt_sub_dur:
+                        raise ValueError(
+                            f"slot '{curr.slot_id}' transition_out.duration_sec ({t_dur}) "
+                            f"must be strictly less than next slot '{nxt.slot_id}' "
+                            f"youtube_safe_substitute duration_sec ({nxt_sub_dur})"
+                        )
 
         return self
 
@@ -329,77 +355,52 @@ class Storyboard(StrictModel):
                         f"soundtrack track '{track.track_id}' references unknown chapter_id '{cid}'"
                     )
 
-        # Invariant 9 across youtube_safe substitutes and cross-chapter boundaries.
-        for ch_idx, chapter in enumerate(self.chapters):
-            for clip_idx, clip in enumerate(chapter.clips):
-                prev_out = (
-                    chapter.clips[clip_idx - 1].transition_out.duration_sec
-                    if clip_idx > 0 and chapter.clips[clip_idx - 1].transition_out is not None
-                    else 0.0
-                )
-                curr_out = (
-                    clip.transition_out.duration_sec if clip.transition_out is not None else 0.0
-                )
-                if has_youtube_cut and clip.export_scope == "local_only":
-                    assert clip.youtube_safe_substitute is not None
-                    sub_dur = clip.youtube_safe_substitute.duration_sec
-                    if prev_out + curr_out > sub_dur + FLOAT_EPSILON:
+        # Invariant 9 across chapter boundaries (within-chapter checks run in Chapter).
+        for ch_idx in range(len(self.chapters) - 1):
+            last_clip = self.chapters[ch_idx].clips[-1]
+            if last_clip.transition_out is None:
+                continue
+            t_dur = last_clip.transition_out.duration_sec
+            next_ch = self.chapters[ch_idx + 1]
+            if next_ch.title_card_sec > 0.0:
+                if t_dur >= next_ch.title_card_sec:
+                    raise ValueError(
+                        f"slot '{last_clip.slot_id}' transition_out.duration_sec ({t_dur}) "
+                        f"must be strictly less than next chapter '{next_ch.chapter_id}' "
+                        f"title_card_sec ({next_ch.title_card_sec})"
+                    )
+            else:
+                nxt = next_ch.clips[0]
+                if t_dur >= nxt.duration_sec:
+                    raise ValueError(
+                        f"slot '{last_clip.slot_id}' transition_out.duration_sec ({t_dur}) "
+                        f"must be strictly less than next slot '{nxt.slot_id}' "
+                        f"duration_sec ({nxt.duration_sec})"
+                    )
+                if nxt.youtube_safe_substitute is not None:
+                    nxt_sub_dur = nxt.youtube_safe_substitute.duration_sec
+                    if t_dur >= nxt_sub_dur:
                         raise ValueError(
-                            f"slot '{clip.slot_id}' incoming + outgoing transitions "
-                            f"({prev_out + curr_out}) exceed youtube_safe_substitute "
-                            f"duration_sec ({sub_dur})"
+                            f"slot '{last_clip.slot_id}' transition_out.duration_sec ({t_dur}) "
+                            f"must be strictly less than next slot '{nxt.slot_id}' "
+                            f"youtube_safe_substitute duration_sec ({nxt_sub_dur})"
                         )
-
-                if clip.transition_out is None:
-                    continue
-                t_dur = clip.transition_out.duration_sec
-
-                if has_youtube_cut and clip.export_scope == "local_only":
-                    assert clip.youtube_safe_substitute is not None
-                    if t_dur >= clip.youtube_safe_substitute.duration_sec:
+                nxt_out = (
+                    nxt.transition_out.duration_sec if nxt.transition_out is not None else 0.0
+                )
+                if t_dur + nxt_out > nxt.duration_sec + FLOAT_EPSILON:
+                    raise ValueError(
+                        f"slot '{nxt.slot_id}' incoming + outgoing transitions "
+                        f"({t_dur + nxt_out}) exceed duration_sec ({nxt.duration_sec})"
+                    )
+                if nxt.youtube_safe_substitute is not None:
+                    nxt_sub_dur = nxt.youtube_safe_substitute.duration_sec
+                    if t_dur + nxt_out > nxt_sub_dur + FLOAT_EPSILON:
                         raise ValueError(
-                            f"slot '{clip.slot_id}' transition_out.duration_sec ({t_dur}) must be "
-                            f"strictly less than youtube_safe_substitute duration_sec "
-                            f"({clip.youtube_safe_substitute.duration_sec})"
+                            f"slot '{nxt.slot_id}' incoming + outgoing transitions "
+                            f"({t_dur + nxt_out}) exceed youtube_safe_substitute "
+                            f"duration_sec ({nxt_sub_dur})"
                         )
-
-                if clip_idx + 1 < len(chapter.clips):
-                    nxt = chapter.clips[clip_idx + 1]
-                    if has_youtube_cut and nxt.export_scope == "local_only":
-                        assert nxt.youtube_safe_substitute is not None
-                        if t_dur >= nxt.youtube_safe_substitute.duration_sec:
-                            raise ValueError(
-                                f"slot '{clip.slot_id}' transition_out.duration_sec ({t_dur}) "
-                                f"must be strictly less than next slot '{nxt.slot_id}' "
-                                f"youtube_safe_substitute duration_sec "
-                                f"({nxt.youtube_safe_substitute.duration_sec})"
-                            )
-                elif ch_idx + 1 < len(self.chapters):
-                    next_ch = self.chapters[ch_idx + 1]
-                    if next_ch.title_card_sec > 0.0:
-                        if t_dur >= next_ch.title_card_sec:
-                            raise ValueError(
-                                f"slot '{clip.slot_id}' transition_out.duration_sec ({t_dur}) "
-                                f"must be strictly less than next chapter '{next_ch.chapter_id}' "
-                                f"title_card_sec ({next_ch.title_card_sec})"
-                            )
-                    else:
-                        nxt = next_ch.clips[0]
-                        if t_dur >= nxt.duration_sec:
-                            raise ValueError(
-                                f"slot '{clip.slot_id}' transition_out.duration_sec ({t_dur}) "
-                                f"must be strictly less than next slot '{nxt.slot_id}' "
-                                f"duration_sec ({nxt.duration_sec})"
-                            )
-                        if has_youtube_cut and nxt.export_scope == "local_only":
-                            assert nxt.youtube_safe_substitute is not None
-                            if t_dur >= nxt.youtube_safe_substitute.duration_sec:
-                                raise ValueError(
-                                    f"slot '{clip.slot_id}' transition_out.duration_sec ({t_dur}) "
-                                    f"must be strictly less than next slot '{nxt.slot_id}' "
-                                    f"youtube_safe_substitute duration_sec "
-                                    f"({nxt.youtube_safe_substitute.duration_sec})"
-                                )
 
         return self
 
@@ -748,6 +749,13 @@ class TimelineManifest(StrictModel):
                         )
 
         # Chapter marker ordering, bounds, uniqueness, chapter existence, and timestamp alignment.
+        if self.youtube_chapters and self.youtube_chapters[0].start_frame != 0:
+            raise ValueError(
+                f"first youtube_chapters marker '{self.youtube_chapters[0].chapter_id}' "
+                f"must start at start_frame == 0 ('00:00'), got "
+                f"{self.youtube_chapters[0].start_frame}"
+            )
+
         prev_marker_frame = -1
         seen_marker_chapters: set[str] = set()
         for marker in self.youtube_chapters:
@@ -764,18 +772,17 @@ class TimelineManifest(StrictModel):
                     f"youtube_chapters marker '{marker.chapter_id}' start_frame "
                     f"({marker.start_frame}) must be < total_frames ({self.total_frames})"
                 )
-            if marker.start_frame < prev_marker_frame:
+            if marker.start_frame <= prev_marker_frame:
                 raise ValueError(
-                    "youtube_chapters markers must be ordered by non-decreasing start_frame"
+                    "youtube_chapters markers must have strictly ascending start_frame values"
                 )
             ts_sec = _parse_timestamp_sec(marker.timestamp_str)
-            min_sec = marker.start_frame // self.fps
-            max_sec = (marker.start_frame + self.fps - 1) // self.fps
-            if not (min_sec <= ts_sec <= max_sec):
+            expected_sec = marker.start_frame // self.fps
+            if ts_sec != expected_sec:
                 raise ValueError(
                     f"youtube_chapters marker '{marker.chapter_id}' timestamp_str "
                     f"'{marker.timestamp_str}' ({ts_sec}s) does not match start_frame "
-                    f"{marker.start_frame} at {self.fps} fps (expected {min_sec}..{max_sec}s)"
+                    f"{marker.start_frame} at {self.fps} fps (expected {expected_sec}s)"
                 )
             prev_marker_frame = marker.start_frame
 

@@ -746,6 +746,126 @@ class TestStoryboardSchema:
         with pytest.raises(ValidationError, match="youtube_safe_substitute"):
             Storyboard.model_validate(data)
 
+    def test_substitute_transition_guard_applies_even_when_only_local_master_cut(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["cuts"] = ["local_master"]
+        data["chapters"][0]["clips"][0]["transition_out"]["duration_sec"] = 3.5
+        # substitute duration_sec is 3.5, so 3.5 >= 3.5 must still be rejected when substitute is present
+        with pytest.raises(ValidationError, match="youtube_safe_substitute"):
+            Storyboard.model_validate(data)
+
+    def test_duplicate_vo_id_across_chapters_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        ch2 = copy.deepcopy(data["chapters"][0])
+        ch2["chapter_id"] = "ch_02"
+        ch2["clips"][0]["slot_id"] = "ch02_001"
+        ch2["clips"][1]["slot_id"] = "ch02_002"
+        ch2["voiceovers"][0]["anchor_slot_id"] = "ch02_001"
+        # keeps same vo_id "vo_ch01_01"
+        data["chapters"].append(ch2)
+        with pytest.raises(ValidationError, match="duplicate vo_id"):
+            Storyboard.model_validate(data)
+
+    def test_cross_chapter_transition_ge_next_clip_when_no_title_card_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        ch2 = copy.deepcopy(data["chapters"][0])
+        ch2["chapter_id"] = "ch_02"
+        ch2["title_card_sec"] = 0.0
+        ch2["voiceovers"] = []
+        ch2["clips"][0]["slot_id"] = "ch02_001"
+        ch2["clips"][0]["duration_sec"] = 2.0
+        ch2["clips"][0]["transition_out"] = None
+        ch2["clips"][0]["youtube_safe_substitute"]["duration_sec"] = 3.0
+        ch2["clips"][1]["slot_id"] = "ch02_002"
+        data["chapters"].append(ch2)
+        data["chapters"][0]["clips"][1]["transition_out"] = {
+            "type": "cross_dissolve",
+            "duration_sec": 2.0,
+        }
+        with pytest.raises(ValidationError, match="next slot"):
+            Storyboard.model_validate(data)
+
+    def test_cross_chapter_transition_ge_next_clip_substitute_when_no_title_card_rejected(
+        self,
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        ch2 = copy.deepcopy(data["chapters"][0])
+        ch2["chapter_id"] = "ch_02"
+        ch2["title_card_sec"] = 0.0
+        ch2["voiceovers"] = []
+        ch2["clips"][0]["slot_id"] = "ch02_001"
+        ch2["clips"][0]["duration_sec"] = 4.0
+        ch2["clips"][0]["transition_out"] = None
+        ch2["clips"][0]["youtube_safe_substitute"]["duration_sec"] = 2.0
+        ch2["clips"][1]["slot_id"] = "ch02_002"
+        data["chapters"].append(ch2)
+        data["chapters"][0]["clips"][1]["transition_out"] = {
+            "type": "cross_dissolve",
+            "duration_sec": 2.0,
+        }
+        with pytest.raises(ValidationError, match="youtube_safe_substitute"):
+            Storyboard.model_validate(data)
+
+    def test_storyboard_cross_chapter_three_way_transition_overlap_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        ch2 = copy.deepcopy(data["chapters"][0])
+        ch2["chapter_id"] = "ch_02"
+        ch2["title_card_sec"] = 0.0
+        ch2["voiceovers"] = []
+        ch2["clips"][0]["slot_id"] = "ch02_001"
+        ch2["clips"][0]["duration_sec"] = 2.0
+        ch2["clips"][0]["transition_out"] = {"type": "cross_dissolve", "duration_sec": 1.2}
+        ch2["clips"][0]["youtube_safe_substitute"]["duration_sec"] = 4.0
+        ch2["clips"][1]["slot_id"] = "ch02_002"
+        data["chapters"].append(ch2)
+        # ch_01 last clip transitions 1.2s into ch02_001 (2.0s) which transitions 1.2s out => 2.4 > 2.0
+        data["chapters"][0]["clips"][1]["transition_out"] = {
+            "type": "cross_dissolve",
+            "duration_sec": 1.2,
+        }
+        with pytest.raises(ValidationError, match="incoming \\+ outgoing"):
+            Storyboard.model_validate(data)
+
+    def test_storyboard_cross_chapter_three_way_overlap_on_youtube_substitute_rejected(
+        self,
+    ) -> None:
+        data = _canonical_storyboard_dict()
+        ch2 = copy.deepcopy(data["chapters"][0])
+        ch2["chapter_id"] = "ch_02"
+        ch2["title_card_sec"] = 0.0
+        ch2["voiceovers"] = []
+        ch2["clips"][0]["slot_id"] = "ch02_001"
+        ch2["clips"][0]["duration_sec"] = 4.0
+        ch2["clips"][0]["transition_out"] = {"type": "cross_dissolve", "duration_sec": 1.2}
+        ch2["clips"][0]["youtube_safe_substitute"]["duration_sec"] = 2.0
+        ch2["clips"][1]["slot_id"] = "ch02_002"
+        data["chapters"].append(ch2)
+        # ch_01 last clip transitions 1.2s into ch02_001 (sub 2.0s) which transitions 1.2s out => 2.4 > 2.0
+        data["chapters"][0]["clips"][1]["transition_out"] = {
+            "type": "cross_dissolve",
+            "duration_sec": 1.2,
+        }
+        with pytest.raises(ValidationError, match="youtube_safe_substitute"):
+            Storyboard.model_validate(data)
+
+    def test_storyboard_touching_transitions_ieee754_boundary_accepted(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip3 = copy.deepcopy(data["chapters"][0]["clips"][1])
+        clip3["slot_id"] = "ch01_003"
+        data["chapters"][0]["clips"].append(clip3)
+        # 0.1 + 0.2 == 0.30000000000000004 in IEEE-754; exact sum equals duration_sec 0.3
+        data["chapters"][0]["clips"][0]["transition_out"]["duration_sec"] = 0.1
+        mid = data["chapters"][0]["clips"][1]
+        mid["media_type"] = "photo"
+        mid["treatment"] = "ken_burns"
+        mid["start_sec"] = None
+        mid["end_sec"] = None
+        mid["duration_sec"] = 0.3
+        mid["ducking_intervals_sec"] = []
+        mid["transition_out"] = {"type": "cross_dissolve", "duration_sec": 0.2}
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[1].duration_sec == 0.3
+
 
 # ---------------------------------------------------------------------------
 # Schema 2: TimelineManifest tests
@@ -938,28 +1058,126 @@ class TestTimelineManifestSchema:
         with pytest.raises(ValidationError, match="exceeds duration_frames"):
             TimelineManifest.model_validate(data)
 
-    @pytest.mark.parametrize("bad_ts", ["00:99", "01:60:00", "0:00", "invalid"])
+    def test_exact_touching_transitions_without_three_way_overlap_accepted(self) -> None:
+        data = _canonical_manifest_dict()
+        # Middle clip is 30 frames with transition_in=15 and transition_out=15 (15 + 15 == 30)
+        data["visual_tracks"][1]["timeline_start_frame"] = 75
+        data["visual_tracks"][1]["timeline_end_frame"] = 105
+        data["visual_tracks"][1]["duration_frames"] = 30
+        data["visual_tracks"][1]["motion_duration_frames"] = 30
+        data["visual_tracks"][2]["timeline_start_frame"] = 90
+        data["visual_tracks"][2]["timeline_end_frame"] = 294
+        data["visual_tracks"][2]["duration_frames"] = 204
+        data["total_frames"] = 294
+        data["total_duration_sec"] = round(294 / 30, 6)
+        ev = data["audio_plan"]["clip_audio_events"][0]
+        ev["timeline_start_frame"] = 90
+        ev["timeline_end_frame"] = 294
+        ev["timeline_start_sec"] = round(90 / 30, 6)
+        ev["timeline_end_sec"] = round(294 / 30, 6)
+        ev["speech_or_laughter_timeline_sec"] = [[4.0, 6.0]]
+        data["audio_plan"]["music_events"][0]["timeline_end_frame"] = 294
+        data["audio_plan"]["music_events"][0]["timeline_end_sec"] = round(294 / 30, 6)
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.visual_tracks[1].duration_frames == 30
+
+    def test_timeline_sec_exact_float_tolerance_boundary_accepted(self) -> None:
+        data = _canonical_manifest_dict()
+        # In IEEE-754: abs(12.801 - 12.8) == 0.0010000000000012221 > 0.001
+        # and abs(6.001 - 6.0) == 0.001000000000000334 > 0.001
+        data["total_duration_sec"] = 12.801
+        data["audio_plan"]["clip_audio_events"][0]["timeline_start_sec"] = 6.001
+        data["audio_plan"]["clip_audio_events"][0]["timeline_end_sec"] = 12.801
+        data["audio_plan"]["music_events"][0]["timeline_end_sec"] = 12.801
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.total_duration_sec == 12.801
+
+    @pytest.mark.parametrize(
+        "bad_ts",
+        ["00:60", "00:99", "01:60:00", "01:00:60", "0:00", "00:00\n", "invalid"],
+    )
     def test_youtube_chapter_invalid_timestamp_format_rejected(self, bad_ts: str) -> None:
         data = _canonical_manifest_dict()
         data["youtube_chapters"][0]["timestamp_str"] = bad_ts
         with pytest.raises(ValidationError, match="timestamp_str"):
             TimelineManifest.model_validate(data)
 
+    def test_youtube_chapter_empty_list_accepted(self) -> None:
+        data = _canonical_manifest_dict()
+        data["youtube_chapters"] = []
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.youtube_chapters == []
+
+    @pytest.mark.parametrize(
+        ("start_frame", "ts"),
+        [(15, "00:00"), (30, "00:01")],
+    )
+    def test_youtube_chapter_first_marker_nonzero_start_frame_rejected(
+        self, start_frame: int, ts: str
+    ) -> None:
+        data = _canonical_manifest_dict()
+        data["youtube_chapters"][0]["start_frame"] = start_frame
+        data["youtube_chapters"][0]["timestamp_str"] = ts
+        with pytest.raises(ValidationError, match="start_frame == 0"):
+            TimelineManifest.model_validate(data)
+
     def test_youtube_chapter_timestamp_mismatch_with_start_frame_rejected(self) -> None:
         data = _canonical_manifest_dict()
-        data["youtube_chapters"][0]["start_frame"] = 180
-        data["youtube_chapters"][0]["timestamp_str"] = "00:00"
+        data["visual_tracks"][2]["chapter_id"] = "ch_02"
+        data["youtube_chapters"].append(
+            {
+                "chapter_id": "ch_02",
+                "title": "Second",
+                "start_frame": 180,
+                "timestamp_str": "00:05",
+            }
+        )
         with pytest.raises(ValidationError, match="does not match start_frame"):
             TimelineManifest.model_validate(data)
 
-    def test_youtube_chapter_fractional_second_floor_and_ceil_accepted(self) -> None:
-        # frame 75 at 30fps == 2.5s => both "00:02" (floor) and "00:03" (ceil) valid
-        for ts in ("00:02", "00:03"):
-            data = _canonical_manifest_dict()
-            data["youtube_chapters"][0]["start_frame"] = 75
-            data["youtube_chapters"][0]["timestamp_str"] = ts
-            manifest = TimelineManifest.model_validate(data)
-            assert manifest.youtube_chapters[0].timestamp_str == ts
+    def test_youtube_chapter_fractional_second_floor_accepted(self) -> None:
+        # frame 75 at 30fps == 2.5s => integer floor is 2 ("00:02")
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["chapter_id"] = "ch_02"
+        data["youtube_chapters"].append(
+            {
+                "chapter_id": "ch_02",
+                "title": "Second",
+                "start_frame": 75,
+                "timestamp_str": "00:02",
+            }
+        )
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.youtube_chapters[1].timestamp_str == "00:02"
+
+    def test_youtube_chapter_fractional_second_ceil_rejected(self) -> None:
+        # frame 75 at 30fps == 2.5s => ceil ("00:03") must be rejected under floor rule
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["chapter_id"] = "ch_02"
+        data["youtube_chapters"].append(
+            {
+                "chapter_id": "ch_02",
+                "title": "Second",
+                "start_frame": 75,
+                "timestamp_str": "00:03",
+            }
+        )
+        with pytest.raises(ValidationError, match="does not match start_frame"):
+            TimelineManifest.model_validate(data)
+
+    def test_youtube_chapter_hh_mm_ss_valid_timestamp_accepted(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][2]["chapter_id"] = "ch_02"
+        data["youtube_chapters"].append(
+            {
+                "chapter_id": "ch_02",
+                "title": "Second",
+                "start_frame": 180,
+                "timestamp_str": "00:00:06",
+            }
+        )
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.youtube_chapters[1].timestamp_str == "00:00:06"
 
     def test_youtube_chapter_unknown_chapter_id_rejected(self) -> None:
         data = _canonical_manifest_dict()
@@ -982,29 +1200,57 @@ class TestTimelineManifestSchema:
 
     def test_youtube_chapter_start_frame_ge_total_frames_rejected(self) -> None:
         data = _canonical_manifest_dict()
-        data["youtube_chapters"][0]["start_frame"] = 384
-        data["youtube_chapters"][0]["timestamp_str"] = "00:12"
+        data["visual_tracks"][2]["chapter_id"] = "ch_02"
+        data["youtube_chapters"].append(
+            {
+                "chapter_id": "ch_02",
+                "title": "Past End",
+                "start_frame": 384,
+                "timestamp_str": "00:12",
+            }
+        )
         with pytest.raises(ValidationError, match="total_frames"):
             TimelineManifest.model_validate(data)
 
     def test_youtube_chapter_out_of_order_rejected(self) -> None:
         data = _canonical_manifest_dict()
-        data["visual_tracks"][2]["chapter_id"] = "ch_02"
+        data["visual_tracks"][1]["chapter_id"] = "ch_02"
+        data["visual_tracks"][2]["chapter_id"] = "ch_03"
         data["youtube_chapters"] = [
-            {
-                "chapter_id": "ch_02",
-                "title": "Second",
-                "start_frame": 180,
-                "timestamp_str": "00:06",
-            },
             {
                 "chapter_id": "ch_01",
                 "title": "First",
                 "start_frame": 0,
                 "timestamp_str": "00:00",
             },
+            {
+                "chapter_id": "ch_03",
+                "title": "Third",
+                "start_frame": 180,
+                "timestamp_str": "00:06",
+            },
+            {
+                "chapter_id": "ch_02",
+                "title": "Second",
+                "start_frame": 75,
+                "timestamp_str": "00:02",
+            },
         ]
-        with pytest.raises(ValidationError, match="non-decreasing"):
+        with pytest.raises(ValidationError, match="strictly ascending"):
+            TimelineManifest.model_validate(data)
+
+    def test_youtube_chapter_equal_start_frame_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][2]["chapter_id"] = "ch_02"
+        data["youtube_chapters"].append(
+            {
+                "chapter_id": "ch_02",
+                "title": "Same Frame",
+                "start_frame": 0,
+                "timestamp_str": "00:00",
+            }
+        )
+        with pytest.raises(ValidationError, match="strictly ascending"):
             TimelineManifest.model_validate(data)
 
     def test_clip_audio_event_on_static_photo_rejected(self) -> None:
@@ -1033,6 +1279,28 @@ class TestTimelineManifestSchema:
         with pytest.raises(ValidationError, match="static photo"):
             TimelineManifest.model_validate(data)
 
+    def test_clip_audio_event_on_motion_photo_accepted(self) -> None:
+        data = _canonical_manifest_dict()
+        data["audio_plan"]["clip_audio_events"].append(
+            {
+                "item_id": "ch01_001",
+                "audio_path": "generated/2016/normalized/sha256_9f8a_motion_30fps_sdr.mp4",
+                "source_in_sec": 0.0,
+                "source_out_sec": 2.2,
+                "timeline_start_frame": 75,
+                "timeline_end_frame": 195,
+                "timeline_start_sec": 2.5,
+                "timeline_end_sec": 6.5,
+                "pre_norm_lufs": -18.0,
+                "fade_in_sec": 0.25,
+                "fade_out_sec": 0.25,
+                "isolate_vocals_demucs": False,
+                "speech_or_laughter_timeline_sec": [],
+            }
+        )
+        manifest = TimelineManifest.model_validate(data)
+        assert len(manifest.audio_plan.clip_audio_events) == 2
+
     def test_adjacent_transition_type_mismatch_rejected(self) -> None:
         data = _canonical_manifest_dict()
         data["visual_tracks"][0]["transition_out"] = {"type": "fade_to_black", "frames": 15}
@@ -1059,9 +1327,12 @@ class TestTimelineManifestSchema:
         with pytest.raises(ValidationError, match="duplicate clip_audio_event"):
             TimelineManifest.model_validate(data)
 
-    def test_clip_audio_event_source_trim_mismatch_rejected(self) -> None:
+    @pytest.mark.parametrize(("field", "bad_value"), [("source_in_sec", 12.5), ("source_out_sec", 19.3)])
+    def test_clip_audio_event_source_trim_mismatch_rejected(
+        self, field: str, bad_value: float
+    ) -> None:
         data = _canonical_manifest_dict()
-        data["audio_plan"]["clip_audio_events"][0]["source_in_sec"] = 12.5
+        data["audio_plan"]["clip_audio_events"][0][field] = bad_value
         with pytest.raises(ValidationError, match="source trim"):
             TimelineManifest.model_validate(data)
 
