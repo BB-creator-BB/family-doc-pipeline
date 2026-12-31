@@ -1,0 +1,783 @@
+"""Unit tests for Storyboard and TimelineManifest Pydantic schemas (W1-T1)."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from src.schemas import ClipCandidate, Storyboard, StoryboardClip, TimelineManifest
+
+
+def _canonical_storyboard_dict() -> dict[str, Any]:
+    """Return the canonical storyboard.json example from BUILD_BRIEF.md (v2.3)."""
+    return {
+        "schema_version": "2.3",
+        "year": 2016,
+        "status": "pending_review",
+        "cuts": ["local_master", "youtube_safe"],
+        "fps": 30,
+        "target_duration_sec": 480,
+        "year_context_file": "context/2016_facts.yaml",
+        "soundtrack": [
+            {
+                "track_id": "score_01",
+                "mood_prompt": "Warm nostalgic acoustic guitar and soft cello, 92 BPM, instrumental only",
+                "chapter_ids": ["ch_01"],
+                "audio_path": "generated/2016/music/score_01.wav",
+                "base_gain_db": -8.0,
+                "crossfade_sec": 2.0,
+            }
+        ],
+        "chapters": [
+            {
+                "chapter_id": "ch_01",
+                "title": "Spring in Saigon",
+                "date_label": "March – May 2016",
+                "location_label": "Ho Chi Minh City, Vietnam",
+                "source_cluster_ids": ["month_2016_03", "month_2016_04", "month_2016_05"],
+                "title_card_sec": 3.0,
+                "approved": True,
+                "voiceovers": [
+                    {
+                        "vo_id": "vo_ch01_01",
+                        "audio_path": "context/2016_ch01_memo.m4a",
+                        "anchor_slot_id": "ch01_001",
+                        "offset_sec": 0.5,
+                        "duration_sec": 14.2,
+                        "transcript": "That spring was our last stretch before...",
+                    }
+                ],
+                "clips": [
+                    {
+                        "slot_id": "ch01_001",
+                        "asset_id": "sha256_9f8a",
+                        "media_type": "photo",
+                        "treatment": "ken_burns",
+                        "people": ["Alex", "Sam"],
+                        "start_sec": None,
+                        "end_sec": None,
+                        "duration_sec": 4.0,
+                        "transition_out": {"type": "cross_dissolve", "duration_sec": 0.5},
+                        "lower_third": "Ho Chi Minh City • April 2016",
+                        "cloud_blocked": True,
+                        "safety_override_by_human": False,
+                        "youtube_review": False,
+                        "youtube_approved": False,
+                        "export_scope": "local_only",
+                        "ducking_intervals_sec": [],
+                        "isolate_vocals_demucs": False,
+                        "approved": True,
+                        "youtube_safe_substitute": {
+                            "asset_id": "sha256_5e2d",
+                            "media_type": "photo",
+                            "treatment": "ken_burns",
+                            "people": ["Alex", "Sam"],
+                            "start_sec": None,
+                            "end_sec": None,
+                            "duration_sec": 3.5,
+                            "cloud_blocked": False,
+                            "youtube_review": False,
+                            "youtube_approved": True,
+                            "export_scope": "both",
+                            "ducking_intervals_sec": [],
+                            "isolate_vocals_demucs": False,
+                        },
+                        "alternates": [
+                            {
+                                "asset_id": "sha256_3c1b",
+                                "media_type": "video",
+                                "treatment": "trim",
+                                "people": ["Alex", "Sam"],
+                                "start_sec": 4.2,
+                                "end_sec": 9.8,
+                                "duration_sec": 5.6,
+                                "cloud_blocked": False,
+                                "youtube_review": False,
+                                "youtube_approved": True,
+                                "export_scope": "both",
+                                "ducking_intervals_sec": [[0.8, 3.9]],
+                                "isolate_vocals_demucs": False,
+                            }
+                        ],
+                    },
+                    {
+                        "slot_id": "ch01_002",
+                        "asset_id": "sha256_4b2c",
+                        "media_type": "video",
+                        "treatment": "trim",
+                        "people": ["Alex"],
+                        "start_sec": 12.4,
+                        "end_sec": 19.2,
+                        "duration_sec": 6.8,
+                        "transition_out": None,
+                        "lower_third": None,
+                        "cloud_blocked": False,
+                        "safety_override_by_human": False,
+                        "youtube_review": False,
+                        "youtube_approved": False,
+                        "export_scope": "both",
+                        "ducking_intervals_sec": [[1.2, 4.8]],
+                        "isolate_vocals_demucs": False,
+                        "approved": True,
+                        "youtube_safe_substitute": None,
+                        "alternates": [],
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _canonical_manifest_dict() -> dict[str, Any]:
+    """Return the canonical timeline_manifest.local_master.json example from BUILD_BRIEF.md."""
+    return {
+        "schema_version": "2.3",
+        "year": 2016,
+        "cut_name": "local_master",
+        "fps": 30,
+        "resolution": {"width": 1920, "height": 1080},
+        "total_frames": 384,
+        "total_duration_sec": 12.8,
+        "master_audio_path": "generated/2016/audio/2016_local_master.wav",
+        "youtube_chapters": [
+            {
+                "chapter_id": "ch_01",
+                "title": "Spring in Saigon",
+                "start_frame": 0,
+                "timestamp_str": "00:00",
+            }
+        ],
+        "visual_tracks": [
+            {
+                "item_id": "ch_01_title",
+                "kind": "title_card",
+                "chapter_id": "ch_01",
+                "title": "Spring in Saigon",
+                "subtitle": "March – May 2016 • Ho Chi Minh City, Vietnam",
+                "timeline_start_frame": 0,
+                "timeline_end_frame": 90,
+                "duration_frames": 90,
+                "transition_in": None,
+                "transition_out": {"type": "cross_dissolve", "frames": 15},
+            },
+            {
+                "item_id": "ch01_001",
+                "kind": "clip",
+                "chapter_id": "ch_01",
+                "asset_id": "sha256_9f8a",
+                "asset_path": "generated/2016/stills/sha256_9f8a.jpg",
+                "motion_clip_path": "generated/2016/normalized/sha256_9f8a_motion_30fps_sdr.mp4",
+                "motion_duration_frames": 66,
+                "media_type": "motion_photo",
+                "treatment": "native_motion",
+                "layout": "fullscreen",
+                "timeline_start_frame": 75,
+                "timeline_end_frame": 195,
+                "duration_frames": 120,
+                "source_in_sec": None,
+                "source_out_sec": None,
+                "transition_in": {"type": "cross_dissolve", "frames": 15},
+                "transition_out": {"type": "cross_dissolve", "frames": 15},
+                "lower_third": "Ho Chi Minh City • April 2016",
+                "muted_in_remotion": True,
+            },
+            {
+                "item_id": "ch01_002",
+                "kind": "clip",
+                "chapter_id": "ch_01",
+                "asset_id": "sha256_4b2c",
+                "asset_path": "generated/2016/normalized/sha256_4b2c_30fps_sdr.mp4",
+                "motion_clip_path": None,
+                "motion_duration_frames": None,
+                "media_type": "video",
+                "treatment": "trim",
+                "layout": "vertical_ambient_blur",
+                "timeline_start_frame": 180,
+                "timeline_end_frame": 384,
+                "duration_frames": 204,
+                "source_in_sec": 12.4,
+                "source_out_sec": 19.2,
+                "transition_in": {"type": "cross_dissolve", "frames": 15},
+                "transition_out": None,
+                "lower_third": None,
+                "muted_in_remotion": True,
+            },
+        ],
+        "audio_plan": {
+            "sample_rate_hz": 48000,
+            "target_lufs": -14.0,
+            "true_peak_db": -1.5,
+            "loudness_mode": "static_gain_limiter",
+            "ducking_rules": {
+                "music_under_voiceover_db": -16.0,
+                "music_under_speech_or_laughter_db": -14.0,
+                "clip_audio_under_voiceover_db": -14.0,
+                "ramp_sec": 0.25,
+            },
+            "voiceover_events": [
+                {
+                    "vo_id": "vo_ch01_01",
+                    "audio_path": "context/2016_ch01_memo.m4a",
+                    "pre_norm_lufs": -16.0,
+                    "timeline_start_frame": 90,
+                    "timeline_end_frame": 516,
+                    "timeline_start_sec": 3.0,
+                    "timeline_end_sec": 17.2,
+                }
+            ],
+            "clip_audio_events": [
+                {
+                    "item_id": "ch01_002",
+                    "audio_path": "generated/2016/normalized/sha256_4b2c_30fps_sdr.mp4",
+                    "source_in_sec": 12.4,
+                    "source_out_sec": 19.2,
+                    "timeline_start_frame": 180,
+                    "timeline_end_frame": 384,
+                    "timeline_start_sec": 6.0,
+                    "timeline_end_sec": 12.8,
+                    "pre_norm_lufs": -18.0,
+                    "fade_in_sec": 0.25,
+                    "fade_out_sec": 0.25,
+                    "isolate_vocals_demucs": False,
+                    "speech_or_laughter_timeline_sec": [[7.2, 10.8]],
+                }
+            ],
+            "music_events": [
+                {
+                    "track_id": "score_01",
+                    "audio_path": "generated/2016/music/score_01.wav",
+                    "timeline_start_frame": 0,
+                    "timeline_end_frame": 384,
+                    "timeline_start_sec": 0.0,
+                    "timeline_end_sec": 12.8,
+                    "base_gain_db": -8.0,
+                    "fade_in_sec": 1.0,
+                    "fade_out_sec": 1.5,
+                }
+            ],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Schema 1: Storyboard tests
+# ---------------------------------------------------------------------------
+
+
+class TestStoryboardSchema:
+    def test_valid_canonical_storyboard_and_roundtrip(self) -> None:
+        sb = Storyboard.model_validate(_canonical_storyboard_dict())
+        assert sb.schema_version == "2.3"
+        assert sb.cuts == ["local_master", "youtube_safe"]
+        reparsed = Storyboard.model_validate_json(sb.model_dump_json())
+        assert reparsed == sb
+
+    def test_fail_closed_clip_defaults(self) -> None:
+        clip = StoryboardClip(
+            slot_id="s1",
+            asset_id="sha256_abc",
+            media_type="photo",
+            treatment="ken_burns",
+            duration_sec=3.5,
+        )
+        assert clip.cloud_blocked is True
+        assert clip.safety_override_by_human is False
+        assert clip.youtube_review is False
+        assert clip.youtube_approved is False
+        assert clip.export_scope == "local_only"
+
+    def test_extra_fields_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["unexpected_field"] = 123
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data)
+
+    # Invariant 1: cuts
+    @pytest.mark.parametrize(
+        "cuts",
+        [
+            [],
+            ["invalid_cut"],
+            ["local_master", "local_master"],
+            ["youtube_safe", "youtube_safe"],
+            ["local_master", "youtube_safe", "local_master"],
+        ],
+    )
+    def test_invalid_cuts_rejected(self, cuts: list[str]) -> None:
+        data = _canonical_storyboard_dict()
+        data["cuts"] = cuts
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data)
+
+    def test_local_master_only_cut_allows_local_only_without_substitute(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["cuts"] = ["local_master"]
+        data["chapters"][0]["clips"][0]["youtube_safe_substitute"] = None
+        sb = Storyboard.model_validate(data)
+        assert sb.cuts == ["local_master"]
+
+    # Invariant 2: cloud_blocked without override
+    def test_cloud_blocked_without_override_and_both_scope_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][0]
+        clip["cloud_blocked"] = True
+        clip["safety_override_by_human"] = False
+        clip["export_scope"] = "both"
+        with pytest.raises(ValidationError, match="cloud_blocked"):
+            Storyboard.model_validate(data)
+
+    def test_cloud_blocked_with_human_override_allows_both_scope(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][0]
+        clip["cloud_blocked"] = True
+        clip["safety_override_by_human"] = True
+        clip["export_scope"] = "both"
+        clip["youtube_safe_substitute"] = None
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[0].export_scope == "both"
+
+    def test_alternate_cloud_blocked_without_override_cannot_be_both(self) -> None:
+        data = _canonical_storyboard_dict()
+        alt = data["chapters"][0]["clips"][0]["alternates"][0]
+        alt["cloud_blocked"] = True
+        alt["safety_override_by_human"] = False
+        alt["export_scope"] = "both"
+        with pytest.raises(ValidationError, match="cloud_blocked"):
+            Storyboard.model_validate(data)
+
+    # Invariant 3: youtube_review without youtube_approved
+    def test_youtube_review_unapproved_with_both_scope_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][1]
+        clip["cloud_blocked"] = False
+        clip["youtube_review"] = True
+        clip["youtube_approved"] = False
+        clip["export_scope"] = "both"
+        with pytest.raises(ValidationError, match="youtube_review"):
+            Storyboard.model_validate(data)
+
+    def test_youtube_review_approved_allows_both_scope(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][1]
+        clip["cloud_blocked"] = False
+        clip["youtube_review"] = True
+        clip["youtube_approved"] = True
+        clip["export_scope"] = "both"
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[1].youtube_approved is True
+
+    def test_alternate_youtube_review_unapproved_cannot_be_both(self) -> None:
+        data = _canonical_storyboard_dict()
+        alt = data["chapters"][0]["clips"][0]["alternates"][0]
+        alt["youtube_review"] = True
+        alt["youtube_approved"] = False
+        alt["export_scope"] = "both"
+        with pytest.raises(ValidationError, match="youtube_review"):
+            Storyboard.model_validate(data)
+
+    # Invariant 4: youtube_safe_substitute requirements
+    def test_local_only_missing_substitute_when_youtube_safe_in_cuts_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][0]["youtube_safe_substitute"] = None
+        with pytest.raises(ValidationError, match="youtube_safe_substitute"):
+            Storyboard.model_validate(data)
+
+    def test_substitute_cloud_blocked_rejected_even_with_override(self) -> None:
+        data = _canonical_storyboard_dict()
+        sub = data["chapters"][0]["clips"][0]["youtube_safe_substitute"]
+        sub["cloud_blocked"] = True
+        sub["safety_override_by_human"] = True
+        sub["export_scope"] = "both"
+        with pytest.raises(ValidationError, match="youtube_safe_substitute"):
+            Storyboard.model_validate(data)
+
+    def test_substitute_local_only_scope_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        sub = data["chapters"][0]["clips"][0]["youtube_safe_substitute"]
+        sub["export_scope"] = "local_only"
+        with pytest.raises(ValidationError, match="youtube_safe_substitute"):
+            Storyboard.model_validate(data)
+
+    def test_substitute_unapproved_youtube_review_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        sub = data["chapters"][0]["clips"][0]["youtube_safe_substitute"]
+        sub["youtube_review"] = True
+        sub["youtube_approved"] = False
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data)
+
+    def test_substitute_approved_youtube_review_accepted(self) -> None:
+        data = _canonical_storyboard_dict()
+        sub = data["chapters"][0]["clips"][0]["youtube_safe_substitute"]
+        sub["youtube_review"] = True
+        sub["youtube_approved"] = True
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[0].youtube_safe_substitute is not None
+
+    # Invariant 5: video treatment, trim bounds, duration tolerance
+    def test_video_wrong_treatment_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1]["treatment"] = "ken_burns"
+        with pytest.raises(ValidationError, match="treatment='trim'"):
+            Storyboard.model_validate(data)
+
+    def test_video_missing_trim_bounds_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1]["start_sec"] = None
+        with pytest.raises(ValidationError, match="start_sec"):
+            Storyboard.model_validate(data)
+
+    def test_video_inverted_trim_bounds_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][1]
+        clip["start_sec"] = 10.0
+        clip["end_sec"] = 10.0
+        with pytest.raises(ValidationError, match="0.0 <= start_sec < end_sec"):
+            Storyboard.model_validate(data)
+
+    def test_video_negative_start_sec_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][1]
+        clip["start_sec"] = -0.5
+        clip["end_sec"] = 6.3
+        clip["duration_sec"] = 6.8
+        with pytest.raises(ValidationError, match="0.0 <= start_sec < end_sec"):
+            Storyboard.model_validate(data)
+
+    def test_video_duration_mismatch_beyond_tolerance_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][1]
+        clip["start_sec"] = 12.4
+        clip["end_sec"] = 19.2  # 6.8s
+        clip["duration_sec"] = 6.86  # diff = 0.06 > 0.05
+        with pytest.raises(ValidationError, match="duration_sec"):
+            Storyboard.model_validate(data)
+
+    def test_video_duration_within_tolerance_accepted(self) -> None:
+        data = _canonical_storyboard_dict()
+        clip = data["chapters"][0]["clips"][1]
+        clip["start_sec"] = 12.4
+        clip["end_sec"] = 19.2  # 6.8s
+        clip["duration_sec"] = 6.84  # diff = 0.04 <= 0.05
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[1].duration_sec == 6.84
+
+    def test_alternate_video_duration_mismatch_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        alt = data["chapters"][0]["clips"][0]["alternates"][0]
+        alt["duration_sec"] = 9.0  # end - start == 5.6
+        with pytest.raises(ValidationError, match="duration_sec"):
+            Storyboard.model_validate(data)
+
+    def test_substitute_video_duration_mismatch_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][0]["youtube_safe_substitute"] = {
+            "asset_id": "sha256_subvid",
+            "media_type": "video",
+            "treatment": "trim",
+            "people": [],
+            "start_sec": 1.0,
+            "end_sec": 4.0,
+            "duration_sec": 5.0,  # mismatch
+            "cloud_blocked": False,
+            "youtube_review": False,
+            "youtube_approved": True,
+            "export_scope": "both",
+            "ducking_intervals_sec": [],
+            "isolate_vocals_demucs": False,
+        }
+        with pytest.raises(ValidationError, match="duration_sec"):
+            Storyboard.model_validate(data)
+
+    # Invariant 6: photo and motion_photo treatments
+    @pytest.mark.parametrize("bad_treatment", ["trim", "native_motion"])
+    def test_photo_invalid_treatment_rejected(self, bad_treatment: str) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][0]["treatment"] = bad_treatment
+        with pytest.raises(ValidationError, match="ken_burns"):
+            Storyboard.model_validate(data)
+
+    def test_photo_with_trim_bounds_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][0]["start_sec"] = 0.0
+        data["chapters"][0]["clips"][0]["end_sec"] = 4.0
+        with pytest.raises(ValidationError, match="start_sec=None"):
+            Storyboard.model_validate(data)
+
+    @pytest.mark.parametrize("good_treatment", ["native_motion", "ken_burns"])
+    def test_motion_photo_valid_treatments_accepted(self, good_treatment: str) -> None:
+        cand = ClipCandidate(
+            asset_id="sha256_mp",
+            media_type="motion_photo",
+            treatment=good_treatment,
+            duration_sec=4.0,
+            cloud_blocked=False,
+            export_scope="both",
+        )
+        assert cand.treatment == good_treatment
+
+    def test_motion_photo_trim_treatment_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="native_motion"):
+            ClipCandidate(
+                asset_id="sha256_mp",
+                media_type="motion_photo",
+                treatment="trim",
+                duration_sec=4.0,
+                cloud_blocked=False,
+                export_scope="both",
+            )
+
+    # Invariant 7: ducking_intervals_sec
+    @pytest.mark.parametrize(
+        "bad_intervals",
+        [
+            [[-0.1, 2.0]],
+            [[2.0, 2.0]],
+            [[3.0, 2.0]],
+            [[1.0, 6.9]],  # duration_sec is 6.8
+            [[1.0]],
+            [[1.0, 2.0, 3.0]],
+        ],
+    )
+    def test_invalid_ducking_intervals_rejected(self, bad_intervals: list[list[float]]) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1]["ducking_intervals_sec"] = bad_intervals
+        with pytest.raises(ValidationError):
+            Storyboard.model_validate(data)
+
+    def test_boundary_ducking_interval_accepted(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][1]["ducking_intervals_sec"] = [[0.0, 6.8]]
+        sb = Storyboard.model_validate(data)
+        assert sb.chapters[0].clips[1].ducking_intervals_sec == [(0.0, 6.8)]
+
+    # Invariant 8: uniqueness & referential integrity
+    def test_duplicate_chapter_id_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        ch2 = copy.deepcopy(data["chapters"][0])
+        ch2["voiceovers"] = []
+        ch2["clips"][0]["slot_id"] = "ch02_001"
+        ch2["clips"][1]["slot_id"] = "ch02_002"
+        data["chapters"].append(ch2)  # same chapter_id "ch_01"
+        with pytest.raises(ValidationError, match="duplicate chapter_id"):
+            Storyboard.model_validate(data)
+
+    def test_duplicate_slot_id_across_chapters_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        ch2 = copy.deepcopy(data["chapters"][0])
+        ch2["chapter_id"] = "ch_02"
+        ch2["voiceovers"] = []
+        # keep duplicate slot_id "ch01_001"
+        ch2["clips"][1]["slot_id"] = "ch02_002"
+        data["chapters"].append(ch2)
+        with pytest.raises(ValidationError, match="duplicate slot_id"):
+            Storyboard.model_validate(data)
+
+    def test_voiceover_unknown_anchor_slot_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["voiceovers"][0]["anchor_slot_id"] = "does_not_exist"
+        with pytest.raises(ValidationError, match="anchor_slot_id"):
+            Storyboard.model_validate(data)
+
+    def test_soundtrack_unknown_chapter_id_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["soundtrack"][0]["chapter_ids"] = ["ch_01", "ch_missing"]
+        with pytest.raises(ValidationError, match="chapter_id"):
+            Storyboard.model_validate(data)
+
+    # Invariant 9: transition_out duration bounds
+    def test_transition_out_ge_own_duration_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][0]["transition_out"]["duration_sec"] = 4.0
+        with pytest.raises(ValidationError, match="transition_out.duration_sec"):
+            Storyboard.model_validate(data)
+
+    def test_transition_out_ge_next_clip_duration_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][0]["duration_sec"] = 5.0
+        data["chapters"][0]["clips"][0]["transition_out"]["duration_sec"] = 3.0
+        data["chapters"][0]["clips"][1]["start_sec"] = 0.0
+        data["chapters"][0]["clips"][1]["end_sec"] = 3.0
+        data["chapters"][0]["clips"][1]["duration_sec"] = 3.0
+        data["chapters"][0]["clips"][1]["ducking_intervals_sec"] = []
+        with pytest.raises(ValidationError, match="next slot"):
+            Storyboard.model_validate(data)
+
+    def test_transition_out_ge_substitute_duration_in_youtube_cut_rejected(self) -> None:
+        data = _canonical_storyboard_dict()
+        data["chapters"][0]["clips"][0]["transition_out"]["duration_sec"] = 3.5
+        # substitute duration_sec is 3.5
+        with pytest.raises(ValidationError, match="youtube_safe_substitute"):
+            Storyboard.model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# Schema 2: TimelineManifest tests
+# ---------------------------------------------------------------------------
+
+
+class TestTimelineManifestSchema:
+    def test_valid_canonical_manifest_and_roundtrip(self) -> None:
+        manifest = TimelineManifest.model_validate(_canonical_manifest_dict())
+        assert manifest.total_frames == 384
+        assert manifest.cut_name == "local_master"
+        reparsed = TimelineManifest.model_validate_json(manifest.model_dump_json())
+        assert reparsed == manifest
+
+    # Manifest Invariant 1: duration_frames == end - start > 0
+    def test_visual_track_duration_frames_mismatch_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][0]["duration_frames"] = 91
+        with pytest.raises(ValidationError, match="duration_frames"):
+            TimelineManifest.model_validate(data)
+
+    def test_visual_track_zero_duration_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][0]["timeline_end_frame"] = 0
+        data["visual_tracks"][0]["duration_frames"] = 0
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data)
+
+    # Manifest Invariant 2: adjacent overlap math
+    def test_adjacent_overlap_start_frame_mismatch_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        # prev ends at 90 with transition_out=15 => expected start is 75
+        data["visual_tracks"][1]["timeline_start_frame"] = 76
+        data["visual_tracks"][1]["duration_frames"] = 195 - 76
+        with pytest.raises(ValidationError, match="timeline_start_frame"):
+            TimelineManifest.model_validate(data)
+
+    def test_adjacent_overlap_missing_transition_in_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["transition_in"] = None
+        with pytest.raises(ValidationError, match="transition_in"):
+            TimelineManifest.model_validate(data)
+
+    def test_adjacent_overlap_mismatched_transition_in_frames_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["transition_in"] = {"type": "cross_dissolve", "frames": 10}
+        with pytest.raises(ValidationError, match="transition_in.frames"):
+            TimelineManifest.model_validate(data)
+
+    def test_zero_overlap_with_nonzero_transition_in_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][0]["transition_out"] = None
+        data["visual_tracks"][1]["timeline_start_frame"] = 90
+        data["visual_tracks"][1]["duration_frames"] = 195 - 90
+        # transition_in still has 15 frames despite 0 overlap
+        with pytest.raises(ValidationError, match="zero overlap"):
+            TimelineManifest.model_validate(data)
+
+    # Manifest Invariant 3: starts at 0, total_frames, total_duration_sec
+    def test_first_track_not_starting_at_zero_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][0]["timeline_start_frame"] = 5
+        data["visual_tracks"][0]["duration_frames"] = 85
+        with pytest.raises(ValidationError, match="must be 0"):
+            TimelineManifest.model_validate(data)
+
+    def test_total_frames_mismatch_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["total_frames"] = 385
+        data["total_duration_sec"] = round(385 / 30, 6)
+        with pytest.raises(ValidationError, match="total_frames"):
+            TimelineManifest.model_validate(data)
+
+    def test_total_duration_sec_drift_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["total_duration_sec"] = 12.805  # drift 0.005 > 0.001
+        with pytest.raises(ValidationError, match="total_duration_sec"):
+            TimelineManifest.model_validate(data)
+
+    # Manifest Invariant 4: audio event frame/sec alignment & visual match
+    def test_clip_audio_event_sec_drift_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["audio_plan"]["clip_audio_events"][0]["timeline_start_sec"] = 6.005
+        with pytest.raises(ValidationError, match="timeline_start_sec"):
+            TimelineManifest.model_validate(data)
+
+    def test_voiceover_event_sec_drift_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["audio_plan"]["voiceover_events"][0]["timeline_end_sec"] = 17.25
+        with pytest.raises(ValidationError, match="timeline_end_sec"):
+            TimelineManifest.model_validate(data)
+
+    def test_music_event_sec_drift_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["audio_plan"]["music_events"][0]["timeline_end_sec"] = 12.9
+        with pytest.raises(ValidationError, match="timeline_end_sec"):
+            TimelineManifest.model_validate(data)
+
+    def test_clip_audio_event_frame_mismatch_with_visual_track_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        ev = data["audio_plan"]["clip_audio_events"][0]
+        ev["timeline_start_frame"] = 183
+        ev["timeline_start_sec"] = 6.1
+        with pytest.raises(ValidationError, match="must match visual_tracks"):
+            TimelineManifest.model_validate(data)
+
+    def test_clip_audio_event_unknown_item_id_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["audio_plan"]["clip_audio_events"][0]["item_id"] = "missing_slot"
+        with pytest.raises(ValidationError, match="does not match any visual_tracks"):
+            TimelineManifest.model_validate(data)
+
+    def test_clip_audio_event_referencing_title_card_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        ev = data["audio_plan"]["clip_audio_events"][0]
+        ev["item_id"] = "ch_01_title"
+        ev["timeline_start_frame"] = 0
+        ev["timeline_end_frame"] = 90
+        ev["timeline_start_sec"] = 0.0
+        ev["timeline_end_sec"] = 3.0
+        ev["speech_or_laughter_timeline_sec"] = []
+        with pytest.raises(ValidationError, match="kind='clip'"):
+            TimelineManifest.model_validate(data)
+
+    def test_clip_audio_speech_interval_outside_clip_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["audio_plan"]["clip_audio_events"][0]["speech_or_laughter_timeline_sec"] = [[5.5, 8.0]]
+        with pytest.raises(ValidationError, match="speech/laughter interval"):
+            TimelineManifest.model_validate(data)
+
+    # Manifest Invariant 5: muted_in_remotion & layout
+    def test_unmuted_manifest_clip_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][2]["muted_in_remotion"] = False
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data)
+
+    def test_invalid_layout_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][2]["layout"] = "diptych"
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data)
+
+    # Manifest Invariant 6: native_motion requirements
+    def test_native_motion_missing_clip_path_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["motion_clip_path"] = None
+        with pytest.raises(ValidationError, match="motion_clip_path"):
+            TimelineManifest.model_validate(data)
+
+    @pytest.mark.parametrize("bad_frames", [None, 0, -5, 121])
+    def test_native_motion_invalid_duration_frames_rejected(self, bad_frames: int | None) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["motion_duration_frames"] = bad_frames
+        with pytest.raises(ValidationError, match="motion_duration_frames"):
+            TimelineManifest.model_validate(data)
+
+    def test_native_motion_exact_slot_duration_accepted(self) -> None:
+        data = _canonical_manifest_dict()
+        data["visual_tracks"][1]["motion_duration_frames"] = 120
+        manifest = TimelineManifest.model_validate(data)
+        assert manifest.visual_tracks[1].motion_duration_frames == 120
+
+    def test_dynamic_loudnorm_rejected(self) -> None:
+        data = _canonical_manifest_dict()
+        data["audio_plan"]["loudness_mode"] = "loudnorm"
+        with pytest.raises(ValidationError):
+            TimelineManifest.model_validate(data)
