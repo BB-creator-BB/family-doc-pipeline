@@ -11,14 +11,20 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import logging
 import math
+import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import pillow_heif
+from PIL import Image, ImageOps
 
 from src.db import (
     SCAN_RESULT_STATUSES,
@@ -30,6 +36,18 @@ from src.db import (
     record_safety_scan,
     set_safety_override,
 )
+from src.stage1_ingest import (
+    PHOTO_EXTENSIONS,
+    STANDARD_VIDEO_EXTENSIONS,
+    extract_embedded_motion_mp4,
+    normalize_nfc,
+    strip_extended_length_prefix,
+    to_extended_os_path,
+)
+
+pillow_heif.register_heif_opener()
+
+logger = logging.getLogger(__name__)
 
 # Thresholds for two-stage (NudeNet + OpenCLIP) local signal classification
 NUDITY_BLOCK_THRESHOLD = 0.75
@@ -37,6 +55,7 @@ NUDITY_BORDERLINE_THRESHOLD = 0.25
 BATH_BLOCK_THRESHOLD = 0.70
 BATH_BORDERLINE_THRESHOLD = 0.35
 SWIMWEAR_CONTEXT_THRESHOLD = 0.45
+MAX_LOGGED_SCAN_ERRORS = 10
 
 _HARD_BLOCK_FLAGS: frozenset[str] = frozenset(
     {
@@ -210,7 +229,6 @@ def classify_safety_signals(
         or signals.swimwear_shirtless_score >= SWIMWEAR_CONTEXT_THRESHOLD
     )
 
-    # 1. Explicit nudity, bath, diaper, or medical exposure ALWAYS permanently auto-blocks.
     if (
         signals.explicit_nudity
         or bool(flags_norm & _HARD_BLOCK_FLAGS)
@@ -222,8 +240,6 @@ def classify_safety_signals(
             reason="high_confidence_nudity_or_bath_diaper_medical",
         )
 
-    # High NudeNet exposure score WITHOUT swimwear/shirtless-child context permanently blocks;
-    # WITH swimwear/shirtless-child context, routes to `borderline` for human override.
     if signals.nudity_score >= NUDITY_BLOCK_THRESHOLD:
         if has_swimwear_context:
             return SafetyDecision(
@@ -237,8 +253,6 @@ def classify_safety_signals(
             reason="high_confidence_nudity",
         )
 
-    # 2. Swimwear / shirtless-kid detector flags or skin exposure triggers in swimwear context
-    #    route to `borderline` for explicit human review (`safety_override_by_human`).
     if has_swimwear_flag:
         return SafetyDecision(
             safety_status="borderline",
@@ -257,7 +271,6 @@ def classify_safety_signals(
             reason="uncertain_nudity_or_swimwear_exposure",
         )
 
-    # 3. Ordinary beach/pool/swimwear with zero nudity signal
     if has_swimwear_context:
         if route_all_swimwear_to_borderline:
             return SafetyDecision(
@@ -271,7 +284,6 @@ def classify_safety_signals(
             reason="ordinary_beach_or_swimwear_no_nudity",
         )
 
-    # 4. Clean ordinary asset
     return SafetyDecision(
         safety_status="clear",
         youtube_review=False,
@@ -341,9 +353,12 @@ def _coerce_scanner_output(
 class TwoStageLocalSafetyScanner:
     """Lazy-loaded local `NudeNet` + `OpenCLIP` two-stage safety scanner.
 
-    Scores photos and sampled video frames (1 frame per 2 seconds via `ffmpeg`).
-    Raises `RuntimeError` if local ML packages or `ffmpeg` (for videos) are unavailable,
-    which `run_safety_gate` handles fail-closed (`safety_status='pending'`, `cloud_blocked=1`).
+    - Decodes images via Pillow (`pillow-heif` + `ImageOps.exif_transpose`) into a temporary
+      ASCII-named RGB JPEG before calling `NudeDetector.detect(...)` so `.HEIC`/`.HEIF`,
+      EXIF-rotated stills, non-ASCII Unicode paths, and Windows `\\\\?\\` paths work reliably.
+    - Scores sampled video frames (1 frame per 2 seconds via `ffmpeg`, falling back to frame 1
+      on `<2s` clips) across standalone videos, companion Live Photo clips, AND embedded Motion
+      Photo MP4 trailers (failing closed if trailer extraction or frame sampling fails).
     """
 
     _UNSAFE_PROMPTS: tuple[str, ...] = (
@@ -382,7 +397,7 @@ class TwoStageLocalSafetyScanner:
                 from nudenet import NudeDetector  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError(
-                    "Local safety scan requires `nudenet` to be installed"
+                    "Local safety scan requires `nudenet` to be installed (pip install -e '.[safety]')"
                 ) from exc
             self._nude_detector = NudeDetector()
 
@@ -392,7 +407,8 @@ class TwoStageLocalSafetyScanner:
                 import torch  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError(
-                    "Local safety scan requires `open_clip_torch` and `torch` to be installed"
+                    "Local safety scan requires `open-clip-torch` and `torch` to be installed "
+                    "(pip install -e '.[safety]')"
                 ) from exc
 
             model, _, preprocess = open_clip.create_model_and_transforms(
@@ -417,9 +433,15 @@ class TwoStageLocalSafetyScanner:
         assert self._nude_detector is not None and self._clip_bundle is not None
         torch, model, preprocess, text_features = self._clip_bundle
 
-        from PIL import Image
+        io_path = to_extended_os_path(image_path)
+        with io_path.open("rb") as fh, Image.open(fh) as img:
+            rgb_img = ImageOps.exif_transpose(img).convert("RGB")
 
-        detections = self._nude_detector.detect(str(image_path)) or []
+        with tempfile.TemporaryDirectory(prefix="nudenet_rgb_") as tmp_s:
+            temp_jpg = Path(tmp_s) / "nudenet_input.jpg"
+            rgb_img.save(temp_jpg, format="JPEG", quality=95)
+            detections = self._nude_detector.detect(str(temp_jpg)) or []
+
         explicit_score = 0.0
         exposure_score = 0.0
         for det in detections:
@@ -430,8 +452,7 @@ class TwoStageLocalSafetyScanner:
             elif label in _NUDENET_EXPOSURE_LABELS:
                 exposure_score = max(exposure_score, score)
 
-        with Image.open(image_path) as img:
-            image_tensor = preprocess(img.convert("RGB")).unsqueeze(0)
+        image_tensor = preprocess(rgb_img).unsqueeze(0)
         with torch.no_grad():
             img_features = model.encode_image(image_tensor)
             img_features = img_features / img_features.norm(dim=-1, keepdim=True)
@@ -453,12 +474,13 @@ class TwoStageLocalSafetyScanner:
     def _sample_video_frames(self, video_path: Path, temp_dir: Path) -> list[Path]:
         fps_expr = f"1/{self._sample_every_sec:g}"
         out_pattern = str(temp_dir / "frame_%05d.jpg")
+        io_video = to_extended_os_path(video_path)
         cmd = [
             self._ffmpeg_bin,
             "-v",
             "error",
             "-i",
-            str(video_path),
+            str(io_video),
             "-vf",
             f"fps={fps_expr}",
             "-q:v",
@@ -469,6 +491,8 @@ class TwoStageLocalSafetyScanner:
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120.0,
             check=False,
         )
@@ -476,7 +500,6 @@ class TwoStageLocalSafetyScanner:
             raise RuntimeError(f"ffmpeg frame sampling failed on {video_path}: {proc.stderr}")
         frames = sorted(temp_dir.glob("frame_*.jpg"))
         if not frames:
-            # Short clips (< 2s): extract first frame explicitly so short videos never pass unscanned
             first_frame = temp_dir / "frame_00001.jpg"
             proc_first = subprocess.run(
                 [
@@ -484,13 +507,15 @@ class TwoStageLocalSafetyScanner:
                     "-v",
                     "error",
                     "-i",
-                    str(video_path),
+                    str(io_video),
                     "-frames:v",
                     "1",
                     str(first_frame),
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=60.0,
                 check=False,
             )
@@ -501,14 +526,27 @@ class TwoStageLocalSafetyScanner:
 
     def __call__(self, item: SafetyScanInput) -> SafetyDecision:
         decisions: list[SafetyDecision] = []
-        if item.media_type in ("photo", "motion_photo"):
+        if item.media_type == "photo":
             decisions.append(classify_safety_signals(self._score_single_image(item.media_path)))
-            if item.media_type == "motion_photo" and item.companion_video_path is not None:
-                with tempfile.TemporaryDirectory(prefix="safety_frames_") as tmp_s:
-                    for frame_p in self._sample_video_frames(
-                        item.companion_video_path, Path(tmp_s)
-                    ):
-                        decisions.append(classify_safety_signals(self._score_single_image(frame_p)))
+            return merge_frame_decisions(decisions)
+
+        if item.media_type == "motion_photo":
+            decisions.append(classify_safety_signals(self._score_single_image(item.media_path)))
+            with tempfile.TemporaryDirectory(prefix="safety_motion_") as tmp_s:
+                tmp_dir = Path(tmp_s)
+                if item.companion_video_path is not None:
+                    motion_video = item.companion_video_path
+                else:
+                    motion_video = tmp_dir / "embedded_motion.mp4"
+                    if not extract_embedded_motion_mp4(item.media_path, motion_video):
+                        raise RuntimeError(
+                            f"Failed to extract embedded Motion Photo video trailer from "
+                            f"{strip_extended_length_prefix(item.media_path)}"
+                        )
+                frames_dir = tmp_dir / "frames"
+                frames_dir.mkdir(parents=True, exist_ok=True)
+                for frame_p in self._sample_video_frames(motion_video, frames_dir):
+                    decisions.append(classify_safety_signals(self._score_single_image(frame_p)))
             return merge_frame_decisions(decisions)
 
         with tempfile.TemporaryDirectory(prefix="safety_frames_") as tmp_s:
@@ -523,12 +561,30 @@ class TwoStageLocalSafetyScanner:
 
 
 def _resolve_safe_path_under_root(root: Path, rel_path: str) -> Path | None:
-    cand = (root / Path(rel_path)).resolve()
+    """Resolve `rel_path` strictly inside `root` (preventing traversal and handling long paths)."""
+    root_clean = Path(os.path.abspath(str(strip_extended_length_prefix(root))))
+    cand_clean = Path(os.path.abspath(str(root_clean / Path(rel_path))))
     try:
-        cand.relative_to(root)
+        cand_clean.relative_to(root_clean)
     except ValueError:
         return None
-    return cand if cand.is_file() else None
+    cand_io = to_extended_os_path(cand_clean)
+    if cand_io.is_file():
+        return cand_io
+
+    # NFC/NFD fallback on byte-exact filesystems when `rel_path` Unicode form differs on disk
+    parent_io = to_extended_os_path(cand_clean.parent)
+    if parent_io.is_dir():
+        target_nfc = normalize_nfc(cand_clean.name)
+        try:
+            for entry in os.listdir(str(parent_io)):
+                if normalize_nfc(entry) == target_nfc:
+                    alt_io = to_extended_os_path(cand_clean.parent / entry)
+                    if alt_io.is_file():
+                        return alt_io
+        except OSError:
+            return None
+    return None
 
 
 def run_safety_gate(
@@ -543,13 +599,14 @@ def run_safety_gate(
     """Run local safety gate across `archive.db` assets (monotonic fail-closed).
 
     - Any asset whose file cannot be resolved, whose scanner raises an exception, or whose
-      scanner returns `None` fails closed (`cloud_blocked` remains `1`).
+      scanner returns `None` fails closed (`cloud_blocked` remains `1`) and logs the failure
+      reason to stderr.
     - Persists completed scans via `src.db.record_safety_scan`, which enforces monotonic
       safety transitions and never downgrades `blocked` or unreviewed `borderline` rows.
     """
-    root = Path(takeout_root).resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Takeout root directory does not exist: {root}")
+    root_clean = Path(os.path.abspath(str(strip_extended_length_prefix(takeout_root))))
+    if not to_extended_os_path(root_clean).is_dir():
+        raise FileNotFoundError(f"Takeout root directory does not exist: {root_clean}")
 
     active_scanner: SafetyScanner = (
         scanner if scanner is not None else TwoStageLocalSafetyScanner()
@@ -574,11 +631,25 @@ def run_safety_gate(
     blocked = 0
     yt_flagged = 0
     failed_closed = 0
+    logged_errors = 0
+    seen_error_messages: set[str] = set()
+
+    def _report_fail_closed(sha_id: str, reason: str) -> None:
+        nonlocal logged_errors
+        logger.warning("Safety scan fail-closed [%s]: %s", sha_id[:12], reason)
+        if reason not in seen_error_messages or logged_errors < MAX_LOGGED_SCAN_ERRORS:
+            seen_error_messages.add(reason)
+            logged_errors += 1
+            print(
+                f"WARNING: Safety scan fail-closed [{sha_id[:12]}]: {reason}",
+                file=sys.stderr,
+            )
 
     for sha in target_hashes:
         asset = get_asset(conn, sha)
         if asset is None:
             failed_closed += 1
+            _report_fail_closed(sha, "Asset row not found in archive.db")
             continue
         if not rescan_non_pending and asset["safety_status"] != "pending":
             continue
@@ -588,7 +659,7 @@ def run_safety_gate(
         chosen_rel_path: str | None = None
         for p_entry in paths:
             rel_p = str(p_entry["rel_path"])
-            cand = _resolve_safe_path_under_root(root, rel_p)
+            cand = _resolve_safe_path_under_root(root_clean, rel_p)
             if cand is not None:
                 resolved_media_path = cand
                 chosen_rel_path = rel_p
@@ -596,14 +667,21 @@ def run_safety_gate(
 
         if resolved_media_path is None or chosen_rel_path is None:
             failed_closed += 1
+            _report_fail_closed(sha, "Media file missing or outside takeout_root")
             continue
 
         comp_abs: Path | None = None
         if asset["companion_video_path"]:
-            comp_abs = _resolve_safe_path_under_root(root, str(asset["companion_video_path"]))
+            comp_abs = _resolve_safe_path_under_root(
+                root_clean,
+                str(asset["companion_video_path"]),
+            )
             if comp_abs is None:
-                # Fail closed if a Motion Photo's companion video is missing or escapes root
                 failed_closed += 1
+                _report_fail_closed(
+                    sha,
+                    f"Companion video {asset['companion_video_path']!r} missing or outside takeout_root",
+                )
                 continue
 
         scan_input = SafetyScanInput(
@@ -623,8 +701,9 @@ def run_safety_gate(
                 raw_out,
                 route_all_swimwear_to_borderline=route_all_swimwear_to_borderline,
             )
-        except Exception:
+        except Exception as exc:
             decision = None
+            _report_fail_closed(sha, f"{type(exc).__name__}: {exc}")
 
         if decision is None:
             failed_closed += 1
@@ -665,18 +744,38 @@ def run_safety_gate(
 
 
 def _to_local_file_uri(path_str: str | None, takeout_root: Path | None) -> str:
+    """Convert a local media or proxy path into a clean `file:///` URI (stripping `\\\\?\\`)."""
     if not path_str:
         return ""
-    p = Path(path_str)
-    if not p.is_absolute() and takeout_root is not None:
-        cand = _resolve_safe_path_under_root(takeout_root, path_str)
+    stripped_input = strip_extended_length_prefix(path_str)
+    # Check Windows drive paths (`C:\...`) even if prefixed with `\\?\` originally
+    is_abs = stripped_input.is_absolute() or (
+        len(str(stripped_input)) >= 3
+        and str(stripped_input)[1] == ":"
+        and str(stripped_input)[2] in ("\\", "/")
+    )
+    if not is_abs and takeout_root is not None:
+        cand = _resolve_safe_path_under_root(takeout_root, str(stripped_input))
         if cand is None:
             return ""
-        p = cand
+        clean_target = strip_extended_length_prefix(cand)
+    else:
+        abs_clean = os.path.abspath(str(stripped_input))
+        clean_target = strip_extended_length_prefix(abs_clean)
+
     try:
-        return p.resolve().as_uri()
+        return clean_target.as_uri()
     except ValueError:
-        return p.as_posix()
+        return clean_target.as_posix()
+
+
+def _is_video_preview_path(path_str: str, media_type: str) -> bool:
+    ext = Path(path_str).suffix.lower()
+    if ext in STANDARD_VIDEO_EXTENSIONS or ext.startswith(".mp"):
+        return True
+    if ext in PHOTO_EXTENSIONS:
+        return False
+    return media_type == "video"
 
 
 def generate_safety_review_html(
@@ -688,12 +787,17 @@ def generate_safety_review_html(
     """Render a self-contained, zero-network static HTML review grid for `borderline` assets.
 
     Displays every `safety_status = 'borderline'` item (`cloud_blocked = 1`) with local
-    thumbnail preview, Takeout metadata badges, Approve (`safety_override_by_human = 1`) vs.
-    Block controls, `youtube_review` toggle, and one-click `safety_decisions.json` download.
+    thumbnail/video preview, Takeout metadata badges, Approve (`safety_override_by_human = 1`)
+    vs. Block controls, `youtube_review` toggle, and one-click `safety_decisions.json` download.
     """
-    out_file = Path(output_path)
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    root_resolved = Path(takeout_root).resolve() if takeout_root is not None else None
+    out_clean = strip_extended_length_prefix(output_path)
+    out_io = to_extended_os_path(out_clean)
+    to_extended_os_path(out_clean.parent).mkdir(parents=True, exist_ok=True)
+    root_clean = (
+        Path(os.path.abspath(str(strip_extended_length_prefix(takeout_root))))
+        if takeout_root is not None
+        else None
+    )
 
     rows = conn.execute(
         """
@@ -729,13 +833,19 @@ def generate_safety_review_html(
         rel_display = html.escape(primary_rel or sha_short, quote=True)
 
         preview_uri = ""
+        preview_source_path = ""
         if row["proxy_path"]:
-            preview_uri = _to_local_file_uri(str(row["proxy_path"]), None)
-        if not preview_uri and primary_rel and root_resolved is not None:
-            preview_uri = _to_local_file_uri(primary_rel, root_resolved)
+            proxy_str = str(row["proxy_path"])
+            preview_uri = _to_local_file_uri(proxy_str, None)
+            if preview_uri:
+                preview_source_path = proxy_str
+        if not preview_uri and primary_rel and root_clean is not None:
+            preview_uri = _to_local_file_uri(primary_rel, root_clean)
+            if preview_uri:
+                preview_source_path = primary_rel
         preview_uri_esc = html.escape(preview_uri, quote=True)
 
-        if media_type == "video" and preview_uri_esc and not row["proxy_path"]:
+        if preview_uri_esc and _is_video_preview_path(preview_source_path, media_type):
             media_tag = (
                 f'<video src="{preview_uri_esc}" controls preload="metadata" muted></video>'
             )
@@ -745,7 +855,7 @@ def generate_safety_review_html(
             media_tag = '<div class="no-preview">No local preview URI</div>'
 
         badges: list[str] = [
-            f'<span class="badge badge-borderline">BORDERLINE</span>',
+            '<span class="badge badge-borderline">BORDERLINE</span>',
             f'<span class="badge badge-type">{html.escape(media_type, quote=True)}</span>',
         ]
         if favorited:
@@ -893,24 +1003,20 @@ def generate_safety_review_html(
 </body>
 </html>
 """
-    out_file.write_text(document, encoding="utf-8", newline="\n")
-    return out_file
+    out_io.write_text(document, encoding="utf-8", newline="\n")
+    return out_clean
 
 
 def apply_safety_review_decisions(
     conn: sqlite3.Connection,
     decisions_source: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
 ) -> SafetyReviewApplySummary:
-    """Apply exported human safety review decisions from `safety_review.html` into `archive.db`.
-
-    Delegates every decision to `src.db.set_safety_override`, ensuring only `borderline`
-    (or already human-overridden) items can be approved (`safety_override_by_human = 1`,
-    `cloud_blocked = 0`) while rejected items fail closed (`safety_status = 'blocked'`,
-    `cloud_blocked = 1`).
-    """
+    """Apply exported human safety review decisions from `safety_review.html` into `archive.db`."""
     raw_obj: Any
     if isinstance(decisions_source, (str, Path)):
-        raw_obj = json.loads(Path(decisions_source).read_text(encoding="utf-8"))
+        raw_obj = json.loads(
+            to_extended_os_path(decisions_source).read_text(encoding="utf-8")
+        )
     else:
         raw_obj = decisions_source
 
@@ -1003,6 +1109,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     takeout_root=args.takeout_root,
                 )
             print(json.dumps(summary.__dict__, indent=2))
+            if summary.evaluated == 0 and summary.failed_closed > 0:
+                print(
+                    f"ERROR: Safety gate evaluated 0 assets while {summary.failed_closed} "
+                    "asset(s) failed closed (verify local ML dependencies and media paths).",
+                    file=sys.stderr,
+                )
+                return 1
         elif args.command == "render-html":
             out = generate_safety_review_html(
                 conn,

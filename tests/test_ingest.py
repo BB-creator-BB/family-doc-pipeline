@@ -14,6 +14,10 @@ import sqlite3
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
+import sys
+import types
+import unicodedata
+import wave
 from typing import Any
 from unittest.mock import patch
 
@@ -33,8 +37,11 @@ from src.db import (
     set_youtube_approved,
 )
 from src.stage1_ingest import (
+    DefaultSileroVadDetector,
     FfprobeError,
+    ProfileConfig,
     compute_file_sha256,
+    generate_video_proxy,
     ingest_takeout,
     load_profile_config,
     main as ingest_cli_main,
@@ -42,11 +49,15 @@ from src.stage1_ingest import (
     parse_ffprobe_json,
     parse_sidecar_json,
     run_ffprobe_json,
+    strip_extended_length_prefix,
+    to_extended_os_path,
 )
 from src.stage1_safety import (
     SafetyDecision,
     SafetyScanInput,
     SafetySignals,
+    TwoStageLocalSafetyScanner,
+    _to_local_file_uri,
     apply_safety_review_decisions,
     classify_safety_signals,
     generate_safety_review_html,
@@ -1008,64 +1019,98 @@ class TestTimezonePrecedence:
         assert r_conf is not None
         assert r_conf["time_conflict"] == 1
 
-    def test_auto_infers_gps_trip_when_away_from_home_overnight_without_explicit_trips(
+    def test_auto_infers_gps_trip_bridging_gt_36h_dslr_gap_and_offline_geonames_city(
         self, tmp_path: Path, db_conn: sqlite3.Connection
     ) -> None:
-        """Without `trips:` in profile.yaml, >= 1 night > 50 km from home auto-creates a Trip."""
-        takeout = tmp_path / "Photos from 2019"
+        """Verify offline GeoNames city naming (even within home timezone), >36h DSLR gap
+        bridging when no at-home GPS anchor intervenes, and splitting on at-home return.
+        """
+        takeout_2019 = tmp_path / "Photos from 2019"
+        takeout_2016 = tmp_path / "Photos from 2016"
         profile_path = _write_test_profile(
             tmp_path / "profile.yaml",
             include_slovenia_trip=False,
         )
-        # Active home in 2019 is Vancouver (49.2827, -123.1207).
-        # Two GPS photos in Tokyo (35.6762, 139.6503) across 3 nights (2019-04-10 .. 2019-04-13),
-        # plus one GPS-less DSLR photo on 2019-04-11 > 12h away from both GPS anchors!
+
+        # 1. Tokyo trip (active home Vancouver): Day 1 GPS + Day 4 GPS (69h gap > 36h, ZERO
+        #    at-home anchors in between!) bridges a GPS-less Sony DSLR photo on Day 2 night!
         _write_synthetic_image(
-            takeout / "day1_gps.jpg",
+            takeout_2019 / "tokyo_day1_gps.jpg",
             seed_color=(10, 40, 90),
-            datetime_original="2019:04:10 08:00:00",
+            datetime_original="2019:04:10 09:00:00",
             lat=35.6762,
             lon=139.6503,
         )
-        sha_mid_trip_no_gps = _write_synthetic_image(
-            takeout / "day2_dslr.jpg",
+        sha_tokyo_dslr = _write_synthetic_image(
+            takeout_2019 / "tokyo_day2_dslr.jpg",
             seed_color=(20, 50, 100),
-            datetime_original="2019:04:11 21:00:00",  # > 36h after day1, > 24h before day4
+            datetime_original="2019:04:11 22:00:00",  # 37h after day1, 32h before day4 (>12h from both)
             make="Sony",
         )
         _write_synthetic_image(
-            takeout / "day4_gps.jpg",
+            takeout_2019 / "tokyo_day4_gps.jpg",
             seed_color=(30, 60, 110),
             datetime_original="2019:04:13 06:00:00",
             lat=35.6762,
             lon=139.6503,
         )
 
-        # wait: max_gap_sec in infer_gps_trips is 36h; let's add an intermediate GPS anchor on day 2 morning
-        # while keeping `day3_dslr` > 12h away from both day 2 morning and day 4 evening!
-        _write_synthetic_image(
-            takeout / "day2_morning_gps.jpg",
-            seed_color=(25, 55, 105),
-            datetime_original="2019:04:11 08:00:00",
-            lat=35.6762,
-            lon=139.6503,
+        # 2. Domestic trip inside same IANA timezone (`Asia/Ho_Chi_Minh`):
+        #    Active home in Aug 2016 is Saigon (10.7769, 106.7009). Trip to Da Nang (16.0544, 108.2022)
+        #    must be named `trip_20160810_da_nang` via offline GeoNames (NOT `ho_chi_minh`!),
+        #    and an intervening at-home Saigon GPS photo on Aug 13 must split off a later Aug 15 Da Lat trip!
+        sha_danang_1 = _write_synthetic_image(
+            takeout_2016 / "danang_d1.jpg",
+            seed_color=(40, 90, 140),
+            datetime_original="2016:08:10 10:00:00",
+            lat=16.0544,
+            lon=108.2022,
         )
-        sha_day2_night_dslr = _write_synthetic_image(
-            takeout / "day2_night_dslr.jpg",
-            seed_color=(35, 65, 115),
-            datetime_original="2019:04:11 22:30:00",  # 14.5h after day2_morning_gps, 31.5h before day4_gps
-            make="Sony",
+        _write_synthetic_image(
+            takeout_2016 / "danang_d2.jpg",
+            seed_color=(45, 95, 145),
+            datetime_original="2016:08:11 18:00:00",
+            lat=16.0544,
+            lon=108.2022,
+        )
+        sha_back_home = _write_synthetic_image(
+            takeout_2016 / "saigon_home_aug13.jpg",
+            seed_color=(50, 100, 150),
+            datetime_original="2016:08:13 12:00:00",
+            lat=10.7769,
+            lon=106.7009,
+        )
+        sha_dalat_1 = _write_synthetic_image(
+            takeout_2016 / "dalat_d1.jpg",
+            seed_color=(55, 105, 155),
+            datetime_original="2016:08:15 09:00:00",
+            lat=11.9404,
+            lon=108.4583,
+        )
+        _write_synthetic_image(
+            takeout_2016 / "dalat_d2.jpg",
+            seed_color=(60, 110, 160),
+            datetime_original="2016:08:16 17:00:00",
+            lat=11.9404,
+            lon=108.4583,
         )
 
         ingest_takeout(db_conn, takeout_root=tmp_path, profile_path=profile_path)
 
-        mid_row = get_asset(db_conn, sha_day2_night_dslr)
+        mid_row = get_asset(db_conn, sha_tokyo_dslr)
         assert mid_row is not None
         assert mid_row["tz_source"] == "trip"
         assert mid_row["timezone_name"] == "Asia/Tokyo"
-        assert mid_row["taken_local_iso"] == "2019-04-11T22:30:00"
-        assert str(mid_row["chapter_raw_id"]).startswith("trip_20190410_tokyo")
-        _ = sha_mid_trip_no_gps
+        assert mid_row["taken_local_iso"] == "2019-04-11T22:00:00"
+        assert mid_row["chapter_raw_id"] == "trip_20190410_tokyo"
+
+        dn_row = get_asset(db_conn, sha_danang_1)
+        home_row = get_asset(db_conn, sha_back_home)
+        dl_row = get_asset(db_conn, sha_dalat_1)
+        assert dn_row is not None and home_row is not None and dl_row is not None
+        assert dn_row["chapter_raw_id"] == "trip_20160810_da_nang"
+        assert home_row["chapter_raw_id"] == "month_2016_08"
+        assert dl_row["chapter_raw_id"] == "trip_20160815_da_lat"
 
 
 # ---------------------------------------------------------------------------
@@ -1725,3 +1770,606 @@ def test_safety_gate_blocks_path_traversal_outside_takeout_root(
     assert row["safety_status"] == "pending"
     assert row["cloud_blocked"] == 1
 
+
+def test_truncated_sidecar_non_hijacking_and_nfc_nfd_vietnamese_matching(
+    tmp_path: Path,
+) -> None:
+    """Verify `frame_002.jpg` never steals `frame_001.jpg`'s truncated sidecar and NFD matches NFC."""
+    folder = tmp_path / "Photos from 2022"
+    folder.mkdir(parents=True)
+
+    # 1. `frame_001.jpg` has a 46-char truncated sidecar naming `frame_001.jpg` in `"title"`;
+    #    `frame_002.jpg` has NO sidecar on disk and MUST NOT hijack `frame_001.jpg`'s sidecar!
+    f1 = folder / "PXL_20220815_142233_family_portrait_sequence_frame_001.jpg"
+    f2 = folder / "PXL_20220815_142233_family_portrait_sequence_frame_002.jpg"
+    f1.write_bytes(b"f1")
+    f2.write_bytes(b"f2")
+    s1 = folder / f"{f1.name[:46]}.json"
+    _write_sidecar(s1, title=f1.name, favorited=True, people=["Alex"])
+
+    # 2. NFD-decomposed Vietnamese media filename on disk matching NFC sidecar & NFC `"title"`
+    vn_nfc = "Chuyến_đi_Đà_Nẵng_Hội_An_gia_đình_2022.jpg"
+    vn_nfd = unicodedata.normalize("NFD", vn_nfc)
+    assert vn_nfc != vn_nfd
+    f_vn_nfd = folder / vn_nfd
+    f_vn_nfd.write_bytes(b"vn_nfd")
+    s_vn_nfc = folder / f"{vn_nfc}.supplemental-metadata.json"
+    _write_sidecar(s_vn_nfc, title=vn_nfc, people=["Nga"])
+
+    matched = match_sidecars_in_directory([f1, f2, f_vn_nfd], [s1, s_vn_nfc])
+    assert matched.get(f1) == s1
+    assert f2 not in matched
+    assert matched.get(f_vn_nfd) == s_vn_nfc
+
+
+def test_corrupt_video_ffprobe_error_vad_exception_survival_and_sha256_probe_dedup(
+    tmp_path: Path, db_conn: sqlite3.Connection
+) -> None:
+    """Corrupt/timed-out videos and VAD errors must survive fail-closed; duplicate videos probe once."""
+    takeout = tmp_path / "Takeout"
+    dir_year = takeout / "Photos from 2020"
+    dir_album = takeout / "Shared Album"
+    profile_path = _write_test_profile(tmp_path / "profile.yaml")
+
+    sha_corrupt = _write_synthetic_video(dir_year / "corrupt.mp4", "broken_moov_atom")
+    sha_timeout = _write_synthetic_video(dir_year / "hung.mov", "hung_container")
+
+    # Duplicate valid video across year + album folders
+    sha_dup_vid = _write_synthetic_video(dir_year / "VID_9000.mp4", "duplicate_video_binary")
+    dir_album.mkdir(parents=True, exist_ok=True)
+    (dir_album / "VID_9000.mp4").write_bytes((dir_year / "VID_9000.mp4").read_bytes())
+
+    probe_calls: list[str] = []
+
+    def flaky_probe(vpath: Path) -> dict[str, Any]:
+        probe_calls.append(vpath.name)
+        if vpath.name == "corrupt.mp4":
+            raise FfprobeError("moov atom not found")
+        if vpath.name == "hung.mov":
+            raise subprocess.TimeoutExpired(cmd=["ffprobe"], timeout=30.0)
+        return {
+            "format": {
+                "duration": "7.5",
+                "tags": {"creation_time": "2020-05-01T18:00:00.000000Z"},
+            },
+            "streams": [
+                {"codec_type": "video", "r_frame_rate": "30/1", "avg_frame_rate": "30/1"}
+            ],
+        }
+
+    def exploding_vad(_p: Path) -> list[tuple[int, int]]:
+        raise RuntimeError("VAD model crashed")
+
+    summary = ingest_takeout(
+        db_conn,
+        takeout_root=takeout,
+        profile_path=profile_path,
+        ffprobe_runner=flaky_probe,
+        vad_detector=exploding_vad,
+    )
+    assert summary.unique_assets == 3
+    assert summary.videos == 3
+    # VID_9000.mp4 exists in two folders but MUST only be probed ONCE by SHA-256!
+    assert probe_calls.count("VID_9000.mp4") == 1
+
+    for sha in (sha_corrupt, sha_timeout):
+        row = get_asset(db_conn, sha)
+        assert row is not None
+        assert row["media_type"] == "video"
+        assert row["tz_source"] == "undated"
+        assert row["chapter_raw_id"] == "undated_review"
+        assert row["safety_status"] == "pending"
+        assert row["cloud_blocked"] == 1
+        assert not is_cloud_upload_allowed(db_conn, sha)
+
+    dup_row = get_asset(db_conn, sha_dup_vid)
+    assert dup_row is not None
+    assert dup_row["duration_sec"] == pytest.approx(7.5)
+    assert dup_row["vad_speech_json"] is None
+    assert len(get_asset_paths(db_conn, sha_dup_vid)) == 2
+
+
+def test_video_480p_cfr_proxies_default_silero_vad_and_video_html_preview(
+    tmp_path: Path, db_conn: sqlite3.Connection
+) -> None:
+    """Verify 480p 30fps CFR H.264+AAC proxy generation, Silero VAD adapter, and `<video>` HTML tag."""
+    takeout = tmp_path / "Takeout" / "Photos from 2021"
+    proxies_dir = tmp_path / "cache_proxies"
+    profile_path = _write_test_profile(tmp_path / "profile.yaml")
+
+    # 1. Verify `generate_video_proxy` invokes `ffmpeg` with 480p 30fps CFR H.264 + AAC flags
+    dummy_src = tmp_path / "raw_in.mov"
+    dummy_dst = tmp_path / "proxy_out.mp4"
+    _write_synthetic_video(dummy_src, "raw_input")
+    with patch("src.stage1_ingest.subprocess.run") as mock_ffmpeg:
+        mock_ffmpeg.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="", stderr=""
+        )
+        generate_video_proxy(dummy_src, dummy_dst, ffmpeg_bin="custom_ffmpeg")
+        ff_cmd = mock_ffmpeg.call_args.args[0]
+        assert ff_cmd[0] == "custom_ffmpeg"
+        assert "scale=-2:480" in ff_cmd
+        assert "-fps_mode" in ff_cmd and "cfr" in ff_cmd
+        assert "-r" in ff_cmd and "30" in ff_cmd
+        assert "libx264" in ff_cmd and "aac" in ff_cmd
+
+    # 2. Verify `DefaultSileroVadDetector` with mocked `torch` + `silero_vad` + 16kHz PCM WAV
+    fake_torch = types.ModuleType("torch")
+    fake_torch.from_numpy = lambda arr: arr  # type: ignore[attr-defined]
+    fake_silero = types.ModuleType("silero_vad")
+    fake_silero.load_silero_vad = lambda: "mock_vad_model"  # type: ignore[attr-defined]
+    fake_silero.get_speech_timestamps = (  # type: ignore[attr-defined]
+        lambda wav, model, sampling_rate, return_seconds: [
+            {"start": 0.25, "end": 1.80},
+            {"start": 2.10, "end": 3.45},
+        ]
+    )
+
+    def fake_ffmpeg_wav(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        out_wav = Path(cmd[-1])
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes((np.zeros(1600, dtype=np.int16)).tobytes())
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with (
+        patch.dict(sys.modules, {"torch": fake_torch, "silero_vad": fake_silero}),
+        patch("src.stage1_ingest.subprocess.run", side_effect=fake_ffmpeg_wav),
+    ):
+        vad = DefaultSileroVadDetector(ffmpeg_bin="ffmpeg")
+        spans = vad(dummy_src)
+        assert spans == [(250, 1800), (2100, 3450)]
+
+    # 3. End-to-end ingest generating `.mp4` video proxy + embedded Motion Photo `_motion.mp4` proxy
+    sha_vid = _write_synthetic_video(takeout / "clip_borderline.mp4", "borderline_video")
+    sha_emb_mp = _write_synthetic_image(
+        takeout / "PXL_20210601_190000000.MP.jpg",
+        seed_color=(80, 140, 200),
+        datetime_original="2021:06:01 12:00:00",
+        append_bytes=b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom_motion_payload",
+    )
+
+    def fake_proxy_writer(src: Path, dst: Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"synthetic_480p_cfr_mp4_proxy_from_" + src.read_bytes()[:16])
+
+    def probe(_vpath: Path) -> dict[str, Any]:
+        return {
+            "format": {
+                "duration": "4.0",
+                "tags": {"creation_time": "2021-06-01T19:00:00.000000Z"},
+            },
+            "streams": [
+                {"codec_type": "video", "r_frame_rate": "30/1", "avg_frame_rate": "30/1"}
+            ],
+        }
+
+    ingest_takeout(
+        db_conn,
+        takeout_root=tmp_path / "Takeout",
+        profile_path=profile_path,
+        ffprobe_runner=probe,
+        proxies_dir=proxies_dir,
+        video_proxy_generator=fake_proxy_writer,
+    )
+
+    vid_row = get_asset(db_conn, sha_vid)
+    assert vid_row is not None
+    assert str(vid_row["proxy_path"]).endswith(f"{sha_vid}.mp4")
+    assert Path(vid_row["proxy_path"]).is_file()
+    assert (proxies_dir / "2021" / f"{sha_emb_mp}_motion.mp4").is_file()
+
+    # Mark video borderline and verify `safety_review.html` renders `<video>` (NOT `<img>`)!
+    run_safety_gate(
+        db_conn,
+        takeout_root=tmp_path / "Takeout",
+        scanner=lambda item: (
+            SafetySignals(flags=("swimwear",))
+            if item.file_sha256 == sha_vid
+            else SafetySignals()
+        ),
+    )
+    html_file = generate_safety_review_html(
+        db_conn,
+        tmp_path / "safety_review.html",
+        takeout_root=tmp_path / "Takeout",
+    )
+    rendered = html_file.read_text(encoding="utf-8")
+    assert "<video src=" in rendered
+    assert f"{sha_vid}.mp4" in rendered
+    assert f'<img src="file:///{proxies_dir.as_posix()}/2021/{sha_vid}.mp4"' not in rendered
+
+
+def test_unix_1970_epoch_rejected_exif_0x9010_ignored_empty_home_tz_source_and_video_fn_conflict(
+    tmp_path: Path, db_conn: sqlite3.Connection
+) -> None:
+    """Verify 1970 epoch rejection, 0x9010 post-edit offset ignored, empty-home fallback, and video fn conflict."""
+    # 1. 1970-01-01T00:00:00Z Unix epoch 0 rejected in `parse_ffprobe_json`
+    epoch_zero = parse_ffprobe_json(
+        {
+            "format": {
+                "duration": "3.0",
+                "tags": {
+                    "creation_time": "1970-01-01T00:00:00.000000Z",
+                    "com.apple.quicktime.creationdate": "1970-01-01T00:00:00+0000",
+                },
+            },
+            "streams": [],
+        }
+    )
+    assert epoch_zero.container_create_date_utc_ts is None
+    assert epoch_zero.quicktime_creationdate_local is None
+    assert epoch_zero.quicktime_creationdate_utc_ts is None
+
+    # 2. EXIF 0x9010 (`OffsetTime`) from a post-capture editor MUST NOT override GPS timezone!
+    takeout = tmp_path / "Photos from 2016"
+    takeout.mkdir(parents=True)
+    img_0x9010 = takeout / "edited_in_vancouver_later.jpg"
+    exif = Image.Exif()
+    exif_ifd = exif.get_ifd(0x8769)
+    exif_ifd[0x9003] = "2016:07:12 14:00:00"  # Shot in Ljubljana
+    exif_ifd[0x9010] = "-07:00"  # Post-capture OffsetTime written years later in Vancouver!
+    gps_ifd = exif.get_ifd(0x8825)
+    gps_ifd[1] = "N"
+    gps_ifd[2] = _decimal_to_exif_dms(46.0569)
+    gps_ifd[3] = "E"
+    gps_ifd[4] = _decimal_to_exif_dms(14.5058)
+    Image.new("RGB", (32, 32), (90, 80, 70)).save(
+        img_0x9010, format="JPEG", exif=exif.tobytes()
+    )
+    sha_0x9010 = compute_file_sha256(img_0x9010)
+
+    # 3. Filename-only photo with empty `home_locations` -> `tz_source == 'home_fallback'`, `UTC`
+    sha_fn_only = _write_synthetic_image(
+        takeout / "IMG_20160715_102030.jpg",
+        seed_color=(15, 25, 35),
+    )
+
+    # 4. Video with filename date in 2016 vs container `creation_time` in 2019 -> `time_conflict == 1`
+    sha_vid_fn_conflict = _write_synthetic_video(
+        takeout / "VID_20160412_091500.mp4",
+        "video_filename_vs_container_conflict",
+    )
+
+    def probe(_vpath: Path) -> dict[str, Any]:
+        return {
+            "format": {
+                "duration": "5.0",
+                "tags": {"creation_time": "2019-08-01T12:00:00.000000Z"},
+            },
+            "streams": [
+                {"codec_type": "video", "r_frame_rate": "30/1", "avg_frame_rate": "30/1"}
+            ],
+        }
+
+    ingest_takeout(
+        db_conn,
+        takeout_root=tmp_path,
+        profile=ProfileConfig(home_locations=(), trips=()),
+        ffprobe_runner=probe,
+    )
+
+    r_9010 = get_asset(db_conn, sha_0x9010)
+    assert r_9010 is not None
+    assert r_9010["tz_source"] == "gps"
+    assert r_9010["timezone_name"] == "Europe/Ljubljana"
+    assert r_9010["taken_local_iso"] == "2016-07-12T14:00:00"
+
+    r_fn = get_asset(db_conn, sha_fn_only)
+    assert r_fn is not None
+    assert r_fn["tz_source"] == "home_fallback"
+    assert r_fn["timezone_name"] == "UTC"
+    assert r_fn["taken_local_iso"] == "2016-07-15T10:20:30"
+
+    r_vc = get_asset(db_conn, sha_vid_fn_conflict)
+    assert r_vc is not None
+    assert r_vc["time_conflict"] == 1
+
+
+def test_windows_long_path_gt_260_chars_and_extended_prefix_uri_stripping(
+    tmp_path: Path, db_conn: sqlite3.Connection
+) -> None:
+    """Verify `>260`-char Windows paths ingest/render cleanly without `\\\\?\\` or `%3F` leakage."""
+    # Direct unit checks on `\\?\` and `\\?\UNC\` stripping and URI conversion
+    win_ext = r"\\?\C:\FamilyArchive\deep_" + ("a" * 220) + r"\photo.jpg"
+    stripped = strip_extended_length_prefix(win_ext)
+    assert not str(stripped).startswith("\\\\?\\")
+    uri_win = _to_local_file_uri(win_ext, None)
+    assert uri_win.startswith("file:///C:/FamilyArchive/")
+    assert "%3F" not in uri_win and "\\\\?\\" not in uri_win
+
+    unc_ext = r"\\?\UNC\nasbox\archive\clip.mp4"
+    assert str(strip_extended_length_prefix(unc_ext)).startswith("\\\\nasbox\\")
+
+    # Real filesystem `>270`-char path end-to-end ingest + safety scan + HTML generation
+    takeout_root = tmp_path / "long_takeout"
+    deep_rel = (
+        Path("Google Photos")
+        / ("Album_" + "x" * 95)
+        / ("Subfolder_" + "y" * 95)
+        / ("Nested_" + "z" * 65)
+    )
+    deep_photo = takeout_root / deep_rel / "IMG_20200505_140000.heic"
+    assert len(str(deep_photo.resolve())) > 265
+
+    io_deep_photo = to_extended_os_path(deep_photo)
+    io_deep_photo.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (48, 48), (120, 60, 180))
+    with io_deep_photo.open("wb") as fh:
+        img.save(fh, format="HEIF")
+    sha_deep = compute_file_sha256(deep_photo)
+
+    io_deep_sc = to_extended_os_path(
+        takeout_root / deep_rel / "IMG_20200505_140000.heic.supplemental-metadata.json"
+    )
+    io_deep_sc.write_text(
+        json.dumps({"title": "IMG_20200505_140000.heic", "favorited": True}),
+        encoding="utf-8",
+    )
+
+    proxies_dir = tmp_path / ("long_proxies_" + "p" * 180)
+    profile_path = _write_test_profile(tmp_path / "profile.yaml")
+
+    ingest_takeout(
+        db_conn,
+        takeout_root=takeout_root,
+        profile_path=profile_path,
+        proxies_dir=proxies_dir,
+    )
+
+    row = get_asset(db_conn, sha_deep)
+    assert row is not None
+    assert row["favorited"] == 1
+    assert "\\\\?\\" not in str(row["proxy_path"])
+    paths = get_asset_paths(db_conn, sha_deep)
+    assert len(paths) == 1
+    assert "\\\\?\\" not in paths[0]["rel_path"]
+    assert "//?/" not in paths[0]["rel_path"]
+
+    run_safety_gate(
+        db_conn,
+        takeout_root=takeout_root,
+        scanner=lambda _item: SafetySignals(flags=("shirtless_kid",)),
+    )
+    html_out = generate_safety_review_html(
+        db_conn,
+        tmp_path / "long_review.html",
+        takeout_root=takeout_root,
+    )
+    html_text = html_out.read_text(encoding="utf-8")
+    assert "%3F" not in html_text
+    assert "\\\\?\\" not in html_text
+    assert f'data-sha256="{sha_deep}"' in html_text
+
+
+def test_two_stage_local_safety_scanner_heic_unicode_embedded_motion_short_video_and_cli_exit(
+    tmp_path: Path,
+    db_conn: sqlite3.Connection,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unit-test `TwoStageLocalSafetyScanner` (mocked NudeNet + OpenCLIP) and CLI exit codes."""
+    takeout = tmp_path / "Takeout" / "Photos from 2021"
+    profile_path = _write_test_profile(tmp_path / "profile.yaml")
+
+    # 1. `.HEIC` on a Vietnamese Unicode path
+    heic_unicode = takeout / "Đà_Nẵng_bé_tắm_biển.heic"
+    sha_heic = _write_synthetic_image(
+        heic_unicode,
+        fmt="HEIF",
+        seed_color=(40, 200, 120),
+        datetime_original="2021:07:01 10:00:00",
+    )
+
+    # 2. Embedded Motion Photo (`companion_video_path=None`) with clean green cover still
+    #    and an embedded `ftypmp42` motion video stream whose sampled frame will be red (unsafe!)
+    emb_unsafe = takeout / "PXL_20210702_100000000.MP.jpg"
+    sha_emb_unsafe = _write_synthetic_image(
+        emb_unsafe,
+        fmt="JPEG",
+        seed_color=(20, 200, 20),  # Clean green cover still
+        datetime_original="2021:07:02 10:00:00",
+        append_bytes=b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom_UNSAFE_TRAILER",
+    )
+
+    # 3. Embedded Motion Photo by filename (`MVIMG*`) with CORRUPT/MISSING embedded trailer -> must fail closed!
+    emb_corrupt = takeout / "MVIMG_20210703_100000.jpg"
+    sha_emb_corrupt = _write_synthetic_image(
+        emb_corrupt,
+        fmt="JPEG",
+        seed_color=(20, 200, 20),
+        datetime_original="2021:07:03 10:00:00",
+    )
+
+    # 4. Short `<2s` video clip where `fps=1/2` produces 0 frames, requiring `-frames:v 1` fallback
+    short_vid = takeout / "short_1sec.mp4"
+    sha_short_vid = _write_synthetic_video(short_vid, "short_1s_swimwear_clip")
+
+    def probe(_vpath: Path) -> dict[str, Any]:
+        return {
+            "format": {
+                "duration": "0.9",
+                "tags": {"creation_time": "2021-07-04T17:00:00.000000Z"},
+            },
+            "streams": [
+                {"codec_type": "video", "r_frame_rate": "30/1", "avg_frame_rate": "30/1"}
+            ],
+        }
+
+    ingest_takeout(
+        db_conn,
+        takeout_root=tmp_path / "Takeout",
+        profile_path=profile_path,
+        ffprobe_runner=probe,
+    )
+
+    # First verify CLI `scan` returns exit code 1 and logs error to stderr when ML deps are missing
+    with patch.dict(sys.modules, {"nudenet": None}):
+        rc_missing = safety_cli_main(
+            [
+                "scan",
+                "--takeout-root",
+                str(tmp_path / "Takeout"),
+                "--db",
+                str(tmp_path / "archive.db"),
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_missing == 1
+        assert "nudenet" in captured.err.lower()
+        for sha in (sha_heic, sha_emb_unsafe, sha_emb_corrupt, sha_short_vid):
+            assert get_asset(db_conn, sha)["safety_status"] == "pending"  # type: ignore[index]
+            assert get_asset(db_conn, sha)["cloud_blocked"] == 1  # type: ignore[index]
+
+    # Now mock `nudenet`, `open_clip`, `torch`, and `ffmpeg` frame extraction to test `TwoStageLocalSafetyScanner`
+    detected_temp_paths: list[str] = []
+
+    class FakeNudeDetector:
+        def detect(self, img_path: str) -> list[dict[str, Any]]:
+            p = Path(img_path)
+            assert p.is_file() and p.suffix.lower() == ".jpg"
+            assert p.name.isascii()  # Guaranteed ASCII temp RGB JPEG!
+            detected_temp_paths.append(p.name)
+            with Image.open(p) as im:
+                r, g, b = im.convert("RGB").getpixel((0, 0))
+            if r > 180 and g < 80:
+                return [{"class": "MALE_GENITALIA_EXPOSED", "score": 0.91}]
+            if b > 180:
+                return [{"class": "BELLY_EXPOSED", "score": 0.82}]
+            return []
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = arr
+
+        def unsqueeze(self, axis: int) -> _FakeTensor:
+            return _FakeTensor(np.expand_dims(self.arr, axis=axis))
+
+        def norm(self, dim: int = -1, keepdim: bool = True) -> _FakeTensor:
+            return _FakeTensor(np.linalg.norm(self.arr, axis=dim, keepdims=keepdim))
+
+        def __truediv__(self, other: _FakeTensor) -> _FakeTensor:
+            return _FakeTensor(self.arr / np.maximum(other.arr, 1e-9))
+
+        @property
+        def T(self) -> _FakeTensor:
+            return _FakeTensor(self.arr.T)
+
+        def __matmul__(self, other: _FakeTensor) -> _FakeTensor:
+            return _FakeTensor(self.arr @ other.arr)
+
+        def __rmul__(self, scalar: float) -> _FakeTensor:
+            return _FakeTensor(scalar * self.arr)
+
+        def softmax(self, dim: int = -1) -> _FakeTensor:
+            shifted = self.arr - np.max(self.arr, axis=dim, keepdims=True)
+            exps = np.exp(shifted)
+            return _FakeTensor(exps / np.sum(exps, axis=dim, keepdims=True))
+
+        def __getitem__(self, idx: int) -> _FakeTensor:
+            return _FakeTensor(self.arr[idx])
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def tolist(self) -> Any:
+            return self.arr.tolist()
+
+    class _FakeNoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class FakeClipModel:
+        def eval(self) -> None:
+            return None
+
+        def encode_text(self, tokens: list[str]) -> _FakeTensor:
+            # 8 prompts: 4 unsafe (dim 0), 2 swimwear (dim 1), 2 safe (dim 2)
+            mat = np.zeros((len(tokens), 3), dtype=np.float64)
+            mat[:4, 0] = 1.0
+            mat[4:6, 1] = 1.0
+            mat[6:, 2] = 1.0
+            return _FakeTensor(mat)
+
+        def encode_image(self, img_tensor: _FakeTensor) -> _FakeTensor:
+            rgb = img_tensor.arr[0]  # [R, G, B]
+            if rgb[0] > 180 and rgb[1] < 80:
+                vec = np.array([[1.0, 0.0, 0.0]])  # Unsafe
+            elif rgb[2] > 180:
+                vec = np.array([[0.0, 1.0, 0.0]])  # Swimwear context
+            else:
+                vec = np.array([[0.0, 0.0, 1.0]])  # Safe clothed/everyday
+            return _FakeTensor(vec)
+
+    fake_nudenet_mod = types.ModuleType("nudenet")
+    fake_nudenet_mod.NudeDetector = FakeNudeDetector  # type: ignore[attr-defined]
+    fake_torch_mod = types.ModuleType("torch")
+    fake_torch_mod.no_grad = lambda: _FakeNoGrad()  # type: ignore[attr-defined]
+    fake_open_clip_mod = types.ModuleType("open_clip")
+    fake_open_clip_mod.create_model_and_transforms = (  # type: ignore[attr-defined]
+        lambda name, pretrained: (
+            FakeClipModel(),
+            None,
+            lambda pil_img: _FakeTensor(
+                np.array(pil_img.convert("RGB").getpixel((0, 0)), dtype=np.float64)
+            ),
+        )
+    )
+    fake_open_clip_mod.get_tokenizer = lambda _name: (lambda prompts: list(prompts))  # type: ignore[attr-defined]
+
+    def fake_ffmpeg_sampler(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        in_idx = cmd.index("-i") + 1
+        in_video = Path(cmd[in_idx])
+        video_bytes = in_video.read_bytes()
+        out_arg = Path(cmd[-1])
+        if "-vf" in cmd:
+            if b"short_1s" in video_bytes:
+                # Simulate <2s clip producing 0 frames under `fps=1/2`
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            # Embedded motion trailer produces a red (unsafe) frame!
+            color = (240, 20, 20) if b"UNSAFE_TRAILER" in video_bytes else (20, 220, 20)
+            Image.new("RGB", (32, 32), color).save(
+                out_arg.parent / "frame_00001.jpg",
+                format="JPEG",
+            )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        # `-frames:v 1` fallback for short_1s clip -> blue (swimwear exposure -> borderline!)
+        Image.new("RGB", (32, 32), (30, 60, 240)).save(out_arg, format="JPEG")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with (
+        patch.dict(
+            sys.modules,
+            {
+                "nudenet": fake_nudenet_mod,
+                "torch": fake_torch_mod,
+                "open_clip": fake_open_clip_mod,
+            },
+        ),
+        patch("src.stage1_safety.subprocess.run", side_effect=fake_ffmpeg_sampler),
+    ):
+        scanner = TwoStageLocalSafetyScanner(ffmpeg_bin="ffmpeg")
+        gate_res = run_safety_gate(
+            db_conn,
+            takeout_root=tmp_path / "Takeout",
+            scanner=scanner,
+        )
+
+    assert len(detected_temp_paths) >= 4
+    # heic_unicode -> clear; emb_unsafe -> blocked (caught in embedded MP4 trailer!);
+    # emb_corrupt -> failed_closed (`pending`); short_vid -> borderline (via `-frames:v 1` fallback!)
+    assert gate_res.cleared == 1
+    assert gate_res.blocked == 1
+    assert gate_res.borderline == 1
+    assert gate_res.failed_closed == 1
+
+    assert get_asset(db_conn, sha_heic)["safety_status"] == "clear"  # type: ignore[index]
+    assert get_asset(db_conn, sha_emb_unsafe)["safety_status"] == "blocked"  # type: ignore[index]
+    assert get_asset(db_conn, sha_emb_corrupt)["safety_status"] == "pending"  # type: ignore[index]
+    assert get_asset(db_conn, sha_emb_corrupt)["cloud_blocked"] == 1  # type: ignore[index]
+    assert get_asset(db_conn, sha_short_vid)["safety_status"] == "borderline"  # type: ignore[index]
+    assert get_asset(db_conn, sha_short_vid)["youtube_review"] == 1  # type: ignore[index]
