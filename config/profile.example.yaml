@@ -41,6 +41,16 @@ home_locations:
     lon: -123.1207
     timezone: "America/Vancouver"
 
+# Optional explicit away-from-home trips (supplements automatic >= 1-night GPS trip detection
+# for GPS-less camera media). Omit or leave empty when relying on GPS + home_locations.
+# trips:
+#   - label: "Summer Trip"
+#     start_date: "2016-07-10"
+#     end_date: "2016-07-24"
+#     timezone: "Europe/Ljubljana"
+#     lat: 46.0569
+#     lon: 14.5058
+
 # Billing & safety spend caps (AI Studio Prepay account with Auto-Reload OFF).
 spend_caps:
   max_usd_per_run: 2.50
